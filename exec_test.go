@@ -221,3 +221,30 @@ func TestOrphanPipeDoesNotHang(t *testing.T) {
 		t.Errorf("stdout = %q", res.Stdout)
 	}
 }
+
+// TestFenceResolvesSimpleFilename pins down the resolution path used by every
+// file-reading built-in. It failed on Windows in CI with an empty result, which
+// pointed at fence() rather than at the built-ins themselves.
+func TestFenceResolvesSimpleFilename(t *testing.T) {
+	r := testRunner(t)
+
+	abs, err := r.fence("a.go")
+	if err != nil {
+		t.Fatalf("fence(a.go) error: %v (root=%q cwd=%q)", err, r.Root, r.Cwd())
+	}
+	if !filepath.IsAbs(abs) {
+		t.Fatalf("fence returned a non-absolute path: %q", abs)
+	}
+	if _, err := os.Stat(abs); err != nil {
+		t.Fatalf("fenced path does not exist: %q: %v", abs, err)
+	}
+
+	// CachedFile is the accessor every file built-in goes through.
+	data, err := r.CachedFile("a.go")
+	if err != nil {
+		t.Fatalf("CachedFile(a.go): %v (root=%q cwd=%q)", err, r.Root, r.Cwd())
+	}
+	if !strings.Contains(string(data), "func Hello") {
+		t.Fatalf("CachedFile returned wrong content: %q", data)
+	}
+}

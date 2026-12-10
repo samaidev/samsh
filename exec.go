@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -407,22 +408,59 @@ func (r *Runner) fence(p string) (string, error) {
 	if !filepath.IsAbs(p) {
 		base := r.Cwd()
 		root := filepath.Clean(r.Root)
-		if base != root && !strings.HasPrefix(base, root+string(os.PathSeparator)) {
+		if !withinRoot(base, root) {
 			base = root
 		}
 		p = filepath.Join(base, p)
 	}
 	p = filepath.Clean(p)
 	root := filepath.Clean(r.Root)
-	if p != root && !strings.HasPrefix(p, root+string(os.PathSeparator)) {
+	if !withinRoot(p, root) {
 		return "", fmt.Errorf("path escapes root fence %q: %s", root, p)
 	}
+	// Resolve symlinks, but compare against a canonicalised root too. On Windows
+	// EvalSymlinks expands 8.3 short names (RUNNER~1 -> runneradmin), so a
+	// root captured in short form would never prefix-match the expanded path and
+	// every single file access would be rejected as an escape.
 	if real, err := filepath.EvalSymlinks(p); err == nil {
-		if real != root && !strings.HasPrefix(real, root+string(os.PathSeparator)) {
+		canonRoot := root
+		if rr, rerr := filepath.EvalSymlinks(root); rerr == nil {
+			canonRoot = filepath.Clean(rr)
+		}
+		if !withinRoot(real, canonRoot) {
 			return "", fmt.Errorf("symlink escapes root fence: %s -> %s", p, real)
 		}
 	}
 	return p, nil
+}
+
+// withinRoot reports whether path is root itself or lives beneath it.
+//
+// The comparison is case-insensitive on Windows and macOS, whose filesystems
+// are case-preserving but case-insensitive: a legitimate path could otherwise
+// be rejected purely because two callers spelled the drive or directory
+// differently.
+func withinRoot(path, root string) bool {
+	if root == "" {
+		return false
+	}
+	a, b := filepath.Clean(path), filepath.Clean(root)
+	if isCaseInsensitiveFS() {
+		a, b = strings.ToLower(a), strings.ToLower(b)
+	}
+	if a == b {
+		return true
+	}
+	return strings.HasPrefix(a, b+string(os.PathSeparator))
+}
+
+// isCaseInsensitiveFS reports whether path comparison should ignore case.
+func isCaseInsensitiveFS() bool {
+	switch runtime.GOOS {
+	case "windows", "darwin":
+		return true
+	}
+	return false
 }
 
 type lockedBuffer struct {
