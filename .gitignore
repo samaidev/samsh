@@ -1,0 +1,13 @@
+# build output
+/samsh
+/samsh.exe
+/dist/
+
+# editor
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db

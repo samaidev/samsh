@@ -1,0 +1,465 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Result is the outcome of one command.
+type Result struct {
+	Stdout   string  `json:"stdout"`
+	Stderr   string  `json:"stderr"`
+	ExitCode int     `json:"exit_code"`
+	Millis   float64 `json:"duration_ms"`
+	TimedOut bool    `json:"timed_out,omitempty"`
+	Err      string  `json:"error,omitempty"`
+	Builtin  string  `json:"builtin,omitempty"`
+}
+
+// Runner executes commands for one workspace. It is created once per process
+// and reused for every call, so repeated commands never pay shell-startup cost.
+type Runner struct {
+	Root    string        // filesystem fence for built-in file operations
+	CwdPath string        // logical cwd (always inside Root)
+	Timeout time.Duration // per external command timeout
+}
+
+// NewRunner builds a runner rooted at the process working directory.
+func NewRunner() *Runner {
+	root := os.Getenv("SAMSH_ROOT")
+	if root == "" {
+		root, _ = os.Getwd()
+	}
+	abs, err := filepath.Abs(root)
+	if err == nil {
+		root = abs
+	}
+	to := 30 * time.Second
+	if v := os.Getenv("SAMSH_TIMEOUT_MS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			to = time.Duration(n) * time.Millisecond
+		}
+	}
+	return &Runner{Root: root, CwdPath: root, Timeout: to}
+}
+
+// Cwd returns the logical working directory.
+func (r *Runner) Cwd() string {
+	if r.CwdPath == "" {
+		return r.Root
+	}
+	return r.CwdPath
+}
+
+// Run executes a command string and reports how long it took.
+func (r *Runner) Run(ctx context.Context, line string) Result {
+	start := time.Now()
+	res := r.run(ctx, line)
+	res.Millis = float64(time.Since(start).Microseconds()) / 1000.0
+	return res
+}
+
+func (r *Runner) run(ctx context.Context, line string) Result {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return Result{}
+	}
+	if needsRealShell(line) {
+		return r.runRealShell(ctx, line)
+	}
+	// Leading `cd`: handled in-process so the cwd persists across calls.
+	if rest, ok := stripCD(line); ok {
+		return r.doCD(rest)
+	}
+
+	segments, err := splitPipelines(line)
+	if err != nil {
+		return Result{ExitCode: 2, Err: err.Error()}
+	}
+
+	var prev *bytes.Buffer
+	var last Result
+	for i, seg := range segments {
+		out, res := r.runSegment(ctx, seg, prev)
+		last = res
+		if res.ExitCode != 0 && i < len(segments)-1 {
+			if out != nil {
+				last.Stdout = out.String()
+			}
+			return last
+		}
+		prev = out
+	}
+	// The final stage (or the only stage) owns stdout.
+	if prev != nil {
+		last.Stdout = prev.String()
+	} else if last.Builtin != "" && last.Stdout == "" {
+		last.Stdout = ""
+	}
+	return last
+}
+
+// needsRealShell reports whether the line uses syntax we do not emulate.
+func needsRealShell(line string) bool {
+	return strings.Contains(line, "&&") || strings.Contains(line, ";") ||
+		strings.Contains(line, "$(") || strings.Contains(line, "`") ||
+		strings.Contains(line, "||")
+}
+
+// stripCD recognises lines that are *only* a `cd` invocation.
+func stripCD(line string) (string, bool) {
+	toks, err := tokenize(line)
+	if err != nil || len(toks) == 0 || toks[0] != "cd" {
+		return "", false
+	}
+	for _, t := range toks {
+		if t == "|" || strings.HasPrefix(t, ">") {
+			return "", false
+		}
+	}
+	return strings.Join(toks[1:], " "), true
+}
+
+func (r *Runner) doCD(target string) Result {
+	target = strings.TrimSpace(target)
+	if target == "" || target == "~" {
+		target = r.Root
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(r.Cwd(), target)
+	}
+	target = filepath.Clean(target)
+	if target != r.Root && !strings.HasPrefix(target, r.Root+string(os.PathSeparator)) {
+		return Result{ExitCode: 1, Stderr: "cd: path escapes root fence: " + target,
+			Err: "path escapes root fence"}
+	}
+	info, err := os.Stat(target)
+	if err != nil || !info.IsDir() {
+		return Result{ExitCode: 1, Stderr: "cd: no such directory: " + target}
+	}
+	r.CwdPath = target
+	return Result{}
+}
+
+// runSegment executes one pipeline stage: redirection, built-in, or external.
+func (r *Runner) runSegment(ctx context.Context, seg string, stdin *bytes.Buffer) (*bytes.Buffer, Result) {
+	toks, err := tokenize(seg)
+	if err != nil {
+		return nil, Result{ExitCode: 2, Err: err.Error()}
+	}
+	words, redir, err := parseRedirects(toks)
+	if err != nil {
+		return nil, Result{ExitCode: 2, Err: err.Error()}
+	}
+	if len(words) == 0 {
+		return nil, Result{}
+	}
+
+	var buf bytes.Buffer
+	name := words[0]
+	var res Result
+
+	if fn, ok := builtins[name]; ok && !builtinDisabled(name) {
+		res = fn(ctx, r, words[1:], stdin, &buf)
+		res.Builtin = name
+	} else {
+		out, code, stderr, err := r.execExternal(ctx, name, words[1:], stdin)
+		res = Result{ExitCode: code, Stderr: stderr}
+		if err != nil {
+			res.Err = err.Error()
+			if code == 0 {
+				res.ExitCode = 127
+			}
+		}
+		buf.Write(out)
+	}
+
+	if redir != nil {
+		if werr := r.writeRedirect(redir, buf.Bytes()); werr != nil {
+			res.ExitCode = 1
+			res.Err = werr.Error()
+			res.Stderr += redir.path + ": " + werr.Error() + "\n"
+		}
+		return nil, res
+	}
+	return &buf, res
+}
+
+type redirect struct {
+	path   string
+	append bool
+}
+
+func parseRedirects(toks []string) ([]string, *redirect, error) {
+	var words []string
+	var red *redirect
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		switch t {
+		case ">", ">>", "1>", "1>>", "2>", "2>>":
+			if i+1 >= len(toks) {
+				return nil, nil, errors.New("syntax error: redirection without target")
+			}
+			red = &redirect{path: toks[i+1], append: strings.HasSuffix(t, ">>")}
+			i++
+		default:
+			words = append(words, t)
+		}
+	}
+	return words, red, nil
+}
+
+func (r *Runner) writeRedirect(red *redirect, data []byte) error {
+	path, err := r.fence(red.path)
+	if err != nil {
+		return err
+	}
+	flags := os.O_CREATE | os.O_WRONLY
+	if red.append {
+		flags |= os.O_APPEND
+	} else {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(path, flags, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(data)
+	return err
+}
+
+// pipeGrace is how long we wait for a completed child's output to flush before
+// we stop caring about its pipes. 150 ms is plenty for normal output and orders
+// of magnitude below the 25-60 s an agent otherwise burns on a leaked pipe.
+const pipeGrace = 150 * time.Millisecond
+
+// execExternal runs a real OS process.
+//
+// The critical trick: we do NOT use exec's pipe-copying goroutines. We hand the
+// child OS level pipes and drain them ourselves in goroutines, then after the
+// process exits we wait only pipeGrace for the drains to finish. A background
+// grandchild that inherited stdout and stays alive can therefore never hold us
+// hostage until a 25-60 s agent timeout.
+func (r *Runner) execExternal(ctx context.Context, name string, args []string, stdin *bytes.Buffer) ([]byte, int, string, error) {
+	cctx, cancel := context.WithTimeout(ctx, r.Timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(cctx, name, args...)
+	cmd.Dir = r.Cwd()
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, 127, "", err
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outR.Close()
+		outW.Close()
+		return nil, 127, "", err
+	}
+
+	var inR *os.File
+	if stdin != nil && stdin.Len() > 0 {
+		inR, err = pipeFromBytes(stdin.Bytes())
+		if err != nil {
+			outR.Close()
+			outW.Close()
+			errR.Close()
+			errW.Close()
+			return nil, 127, "", err
+		}
+		cmd.Stdin = inR
+	}
+
+	cmd.Stdout = outW
+	cmd.Stderr = errW
+
+	if err := cmd.Start(); err != nil {
+		for _, f := range []*os.File{outR, outW, errR, errW, inR} {
+			if f != nil {
+				f.Close()
+			}
+		}
+		return nil, 127, "", err
+	}
+	// Parent must drop the write ends or the drains never see EOF.
+	outW.Close()
+	errW.Close()
+	if inR != nil {
+		inR.Close()
+	}
+
+	var outBuf, errBuf lockedBuffer
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); drain(outR, &outBuf) }()
+	go func() { defer wg.Done(); drain(errR, &errBuf) }()
+
+	waitErr := cmd.Wait()
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(pipeGrace):
+		// Leaked pipe: stop waiting, close our ends, report what we have.
+		outR.Close()
+		errR.Close()
+	}
+
+	out := outBuf.snapshot()
+	stderr := errBuf.snapshot()
+
+	if cctx.Err() == context.DeadlineExceeded {
+		return out, 124, string(stderr), fmt.Errorf("timed out after %s", r.Timeout)
+	}
+	if waitErr != nil {
+		var ee *exec.ExitError
+		if errors.As(waitErr, &ee) {
+			code := ee.ExitCode()
+			if code < 0 {
+				code = 137
+			}
+			return out, code, string(stderr), nil
+		}
+		return out, 127, string(stderr), waitErr
+	}
+	return out, 0, string(stderr), nil
+}
+
+// drain copies from f into buf until EOF or error, then closes f.
+func drain(f *os.File, buf *lockedBuffer) {
+	defer f.Close()
+	chunk := make([]byte, 32*1024)
+	for {
+		n, err := f.Read(chunk)
+		if n > 0 {
+			buf.Write(chunk[:n])
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func pipeFromBytes(b []byte) (*os.File, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		defer w.Close()
+		w.Write(b)
+	}()
+	return r, nil
+}
+
+func (r *Runner) runRealShell(ctx context.Context, line string) Result {
+	shell, args := "/bin/sh", []string{"-c", line}
+	if isWindows() {
+		shell, args = "cmd", []string{"/c", line}
+	}
+	out, code, stderr, err := r.execExternal(ctx, shell, args, nil)
+	res := Result{Stdout: string(out), ExitCode: code, Stderr: stderr}
+	if err != nil {
+		res.Err = err.Error()
+	}
+	return res
+}
+
+// fence resolves a user path and guarantees it stays under Root.
+func (r *Runner) fence(p string) (string, error) {
+	if p == "" {
+		p = "."
+	}
+	if !filepath.IsAbs(p) {
+		base := r.Cwd()
+		root := filepath.Clean(r.Root)
+		if base != root && !strings.HasPrefix(base, root+string(os.PathSeparator)) {
+			base = root
+		}
+		p = filepath.Join(base, p)
+	}
+	p = filepath.Clean(p)
+	root := filepath.Clean(r.Root)
+	if p != root && !strings.HasPrefix(p, root+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes root fence %q: %s", root, p)
+	}
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		if real != root && !strings.HasPrefix(real, root+string(os.PathSeparator)) {
+			return "", fmt.Errorf("symlink escapes root fence: %s -> %s", p, real)
+		}
+	}
+	return p, nil
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) snapshot() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]byte, b.buf.Len())
+	copy(out, b.buf.Bytes())
+	return out
+}
+
+func builtinDisabled(name string) bool {
+	v := os.Getenv("SAMSH_NO_BUILTIN")
+	if v == "" {
+		return false
+	}
+	if v == "1" || v == "*" || v == "all" {
+		return true
+	}
+	for _, part := range strings.Split(v, ",") {
+		if strings.TrimSpace(part) == name {
+			return true
+		}
+	}
+	return false
+}
+
+func isWindows() bool { return os.PathSeparator == '\\' }
+
+// ReadFile is the fenced read helper used by built-ins.
+func (r *Runner) ReadFile(name string) ([]byte, error) {
+	path, err := r.fence(name)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
+// WriteFile is the fenced write helper used by built-ins.
+func (r *Runner) WriteFile(name string, data []byte) error {
+	path, err := r.fence(name)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+// Resolve maps a possibly relative path to an absolute fenced path.
+func (r *Runner) Resolve(p string) (string, error) { return r.fence(p) }

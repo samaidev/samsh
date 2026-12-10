@@ -1,0 +1,223 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// testRunner builds a Runner fenced to a fresh temp dir with a few fixtures.
+func testRunner(t *testing.T) *Runner {
+	t.Helper()
+	dir := t.TempDir()
+	files := map[string]string{
+		"a.go":    "package x\n\nfunc Hello() {}\n\ntype Thing struct{}\n",
+		"b.py":    "def foo():\n    pass\n\nclass Bar:\n    pass\n",
+		"log.txt": "alpha 1\nbeta 2\ngamma 3\n",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sub", "c.go"), []byte("func Nested() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return &Runner{Root: dir, CwdPath: dir, Timeout: 10 * time.Second}
+}
+
+func TestTokenize(t *testing.T) {
+	cases := []struct {
+		in   string
+		want []string
+	}{
+		{`echo hello`, []string{"echo", "hello"}},
+		{`echo "a b"`, []string{"echo", "a b"}},
+		{`echo 'a b'`, []string{"echo", "a b"}},
+		{`cat a.go | wc -l`, []string{"cat", "a.go", "|", "wc", "-l"}},
+		{`echo x > out.txt`, []string{"echo", "x", ">", "out.txt"}},
+		{`echo x >> out.txt`, []string{"echo", "x", ">>", "out.txt"}},
+	}
+	for _, c := range cases {
+		got, err := tokenize(c.in)
+		if err != nil {
+			t.Fatalf("tokenize(%q) error: %v", c.in, err)
+		}
+		if strings.Join(got, "\x00") != strings.Join(c.want, "\x00") {
+			t.Errorf("tokenize(%q)\n got %v\nwant %v", c.in, got, c.want)
+		}
+	}
+}
+
+func TestTokenizeUnterminated(t *testing.T) {
+	if _, err := tokenize(`echo "unclosed`); err == nil {
+		t.Error("expected error for unterminated double quote")
+	}
+	if _, err := tokenize(`echo 'unclosed`); err == nil {
+		t.Error("expected error for unterminated single quote")
+	}
+}
+
+func TestSplitPipelines(t *testing.T) {
+	stages, err := splitPipelines(`cat a.go | grep func | wc -l`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stages) != 3 {
+		t.Fatalf("got %d stages: %v", len(stages), stages)
+	}
+}
+
+func TestBuiltinEcho(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), "echo hello world")
+	if res.Stdout != "hello world\n" {
+		t.Errorf("stdout = %q", res.Stdout)
+	}
+	if res.ExitCode != 0 {
+		t.Errorf("exit = %d", res.ExitCode)
+	}
+	if res.Builtin != "echo" {
+		t.Errorf("builtin = %q", res.Builtin)
+	}
+}
+
+func TestBuiltinPwdTracksCwd(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), "pwd")
+	if strings.TrimSpace(res.Stdout) != r.Root {
+		t.Errorf("pwd = %q, root = %q", res.Stdout, r.Root)
+	}
+}
+
+func TestCatAndWc(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), "cat log.txt")
+	if !strings.Contains(res.Stdout, "beta 2") {
+		t.Errorf("cat missing content: %q", res.Stdout)
+	}
+	res = r.Run(context.Background(), "cat log.txt | wc -l")
+	if strings.TrimSpace(res.Stdout) != "3" {
+		t.Errorf("wc -l = %q, want 3", res.Stdout)
+	}
+}
+
+func TestGrepLineNumbers(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), "grep -n func a.go")
+	if !strings.Contains(res.Stdout, "3:func Hello() {}") {
+		t.Errorf("grep output = %q", res.Stdout)
+	}
+}
+
+func TestGrepNoMatchExitCode(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), "grep -n zzzz a.go")
+	if res.ExitCode != 1 {
+		t.Errorf("exit = %d, want 1", res.ExitCode)
+	}
+}
+
+func TestSliceRange(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), "slice 2-3 log.txt")
+	want := "beta 2\ngamma 3\n"
+	if res.Stdout != want {
+		t.Errorf("slice = %q, want %q", res.Stdout, want)
+	}
+}
+
+func TestOutlineFindsDeclarations(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), "outline")
+	if !strings.Contains(res.Stdout, "a.go:3: func Hello() {}") {
+		t.Errorf("outline = %q", res.Stdout)
+	}
+	if !strings.Contains(res.Stdout, "b.py:1: def foo():") {
+		t.Errorf("outline missing python decl: %q", res.Stdout)
+	}
+}
+
+func TestRedirectWritesFile(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), "echo persisted > out.txt")
+	if res.ExitCode != 0 {
+		t.Fatalf("redirect failed: %+v", res)
+	}
+	data, err := os.ReadFile(filepath.Join(r.Root, "out.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(data)) != "persisted" {
+		t.Errorf("file content = %q", data)
+	}
+}
+
+func TestFenceBlocksEscape(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), "cat ../../etc/passwd")
+	if res.ExitCode == 0 {
+		t.Errorf("fence should have blocked traversal: %+v", res)
+	}
+}
+
+func TestCDPersists(t *testing.T) {
+	r := testRunner(t)
+	if res := r.Run(context.Background(), "cd sub"); res.ExitCode != 0 {
+		t.Fatalf("cd failed: %+v", res)
+	}
+	res := r.Run(context.Background(), "pwd")
+	if !strings.HasSuffix(strings.TrimSpace(res.Stdout), "sub") {
+		t.Errorf("pwd after cd = %q", res.Stdout)
+	}
+}
+
+func TestCDRefusesEscape(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), "cd ../..")
+	if res.ExitCode == 0 {
+		t.Error("cd should refuse to leave the root fence")
+	}
+}
+
+func TestBuiltinDisable(t *testing.T) {
+	t.Setenv("SAMSH_NO_BUILTIN", "echo")
+	if !builtinDisabled("echo") {
+		t.Error("echo should be disabled")
+	}
+	if builtinDisabled("cat") {
+		t.Error("cat should stay enabled")
+	}
+}
+
+func TestJSONKeys(t *testing.T) {
+	r := testRunner(t)
+	os.WriteFile(filepath.Join(r.Root, "d.json"), []byte(`{"b":1,"a":2}`), 0o644)
+	res := r.Run(context.Background(), "jsonkeys d.json")
+	if strings.TrimSpace(res.Stdout) != "a\nb" {
+		t.Errorf("jsonkeys = %q", res.Stdout)
+	}
+}
+
+func TestOrphanPipeDoesNotHang(t *testing.T) {
+	if isWindows() {
+		t.Skip("unix-only pipe test")
+	}
+	r := testRunner(t)
+	// The background sleep inherits stdout and would hold it open for 30s.
+	start := time.Now()
+	res := r.Run(context.Background(), "sh -c 'sleep 30 & echo done'")
+	elapsed := time.Since(start)
+	if elapsed > 5*time.Second {
+		t.Fatalf("orphan pipe stalled for %s — grace period not working", elapsed)
+	}
+	if !strings.Contains(res.Stdout, "done") {
+		t.Errorf("stdout = %q", res.Stdout)
+	}
+}

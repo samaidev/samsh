@@ -1,0 +1,1266 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// builtinFunc runs entirely inside the samsh process: no child spawn, no shell
+// startup, shared caches.
+type builtinFunc func(ctx context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result
+
+var builtins map[string]builtinFunc
+
+func init() {
+	builtins = map[string]builtinFunc{
+		"echo":     biEcho,
+		"pwd":      biPwd,
+		"true":     biTrue,
+		"false":    biFalse,
+		"basename": biBasename,
+		"dirname":  biDirname,
+		"hostname": biHostname,
+		"whoami":   biWhoami,
+		"printenv": biPrintenv,
+		"date":     biDate,
+		"time":     biTime,
+		"cat":      biCat,
+		"ls":       biLs,
+		"head":     biHead,
+		"tail":     biTail,
+		"wc":       biWc,
+		"grep":     biGrep,
+		"rg":       biGrep,
+		"fd":       biFd,
+		"find":     biFd,
+		"slice":    biSlice,
+		"outline":  biOutline,
+		"count":    biCount,
+		"sum":      biSum,
+		"env":      biEnv,
+		"which":    biWhich,
+		"mkdir":    biMkdir,
+		"rm":       biRm,
+		"cp":       biCp,
+		"mv":       biMv,
+		"touch":    biTouch,
+		"stat":     biStat,
+		"realpath": biRealpath,
+		"seq":      biSeq,
+		"rev":      biRev,
+		"uniq":     biUniq,
+		"tr":       biTr,
+		"cut":      biCut,
+		"sort":     biSortWords,
+		"nl":       biNl,
+		"tac":      biTac,
+		"repeat":   biRepeat,
+		"len":      biLen,
+		"jsonkeys": biJSONKeys,
+	}
+}
+
+func printBuiltins() {
+	names := make([]string, 0, len(builtins))
+	for n := range builtins {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	fmt.Printf("samsh %d built-in commands (zero child processes):\n", len(names))
+	for i, n := range names {
+		fmt.Printf("  %-10s", n)
+		if (i+1)%6 == 0 {
+			fmt.Println()
+		}
+	}
+	if len(names)%6 != 0 {
+		fmt.Println()
+	}
+}
+
+// ---------------------------------------------------------------- basics
+
+func biEcho(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	newline := true
+	if len(args) > 0 && args[0] == "-n" {
+		newline = false
+		args = args[1:]
+	}
+	out.WriteString(strings.Join(args, " "))
+	if newline {
+		out.WriteByte('\n')
+	}
+	return Result{}
+}
+
+func biPwd(_ context.Context, r *Runner, _ []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	out.WriteString(r.Cwd())
+	out.WriteByte('\n')
+	return Result{}
+}
+
+func biTrue(_ context.Context, _ *Runner, _ []string, _ *bytes.Buffer, _ *bytes.Buffer) Result {
+	return Result{}
+}
+
+func biFalse(_ context.Context, _ *Runner, _ []string, _ *bytes.Buffer, _ *bytes.Buffer) Result {
+	return Result{ExitCode: 1}
+}
+
+func biBasename(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	if len(args) == 0 {
+		return Result{ExitCode: 1, Err: "basename: missing operand"}
+	}
+	out.WriteString(filepath.Base(args[0]))
+	out.WriteByte('\n')
+	return Result{}
+}
+
+func biDirname(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	if len(args) == 0 {
+		return Result{ExitCode: 1, Err: "dirname: missing operand"}
+	}
+	out.WriteString(filepath.Dir(args[0]))
+	out.WriteByte('\n')
+	return Result{}
+}
+
+func biHostname(_ context.Context, _ *Runner, _ []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	h, _ := os.Hostname()
+	out.WriteString(h)
+	out.WriteByte('\n')
+	return Result{}
+}
+
+func biWhoami(_ context.Context, _ *Runner, _ []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	u := os.Getenv("USER")
+	if u == "" {
+		u = os.Getenv("USERNAME")
+	}
+	if u == "" {
+		u = "unknown"
+	}
+	out.WriteString(u)
+	out.WriteByte('\n')
+	return Result{}
+}
+
+func biPrintenv(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	if len(args) == 0 {
+		for _, kv := range os.Environ() {
+			out.WriteString(kv)
+			out.WriteByte('\n')
+		}
+		return Result{}
+	}
+	code := 0
+	for _, k := range args {
+		v, ok := os.LookupEnv(k)
+		if !ok {
+			code = 1
+			continue
+		}
+		out.WriteString(v)
+		out.WriteByte('\n')
+	}
+	return Result{ExitCode: code}
+}
+
+func biEnv(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	return biPrintenv(context.Background(), nil, args, nil, out)
+}
+
+func biDate(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	layout := "2006-01-02T15:04:05Z07:00"
+	switch {
+	case len(args) > 0 && (args[0] == "+%s" || args[0] == "--epoch"):
+		out.WriteString(strconv.FormatInt(time.Now().Unix(), 10))
+		out.WriteByte('\n')
+		return Result{}
+	case len(args) > 0 && strings.HasPrefix(args[0], "+"):
+		layout = translateDateFormat(strings.TrimPrefix(args[0], "+"))
+	case len(args) > 0 && args[0] == "-u":
+		return biDateUTC(out)
+	}
+	out.WriteString(time.Now().Format(layout))
+	out.WriteByte('\n')
+	return Result{}
+}
+
+func biDateUTC(out *bytes.Buffer) Result {
+	out.WriteString(time.Now().UTC().Format("Mon Jan  2 15:04:05 UTC 2006"))
+	out.WriteByte('\n')
+	return Result{}
+}
+
+// translateDateFormat maps the handful of strftime verbs agents actually use.
+func translateDateFormat(f string) string {
+	rep := strings.NewReplacer(
+		"%Y", "2006", "%m", "01", "%d", "02",
+		"%H", "15", "%M", "04", "%S", "05",
+		"%b", "Jan", "%B", "January", "%a", "Mon", "%A", "Monday",
+		"%Z", "MST", "%z", "-0700", "%%", "%", "%F", "2006-01-02",
+		"%T", "15:04:05", "%s", "-",
+	)
+	return rep.Replace(f)
+}
+
+func biTime(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	start := time.Now()
+	var res Result
+	if len(args) > 0 {
+		restore := r.CwdPath
+		res = r.Run(context.Background(), strings.Join(args, " "))
+		r.CwdPath = restore
+		out.WriteString(res.Stdout)
+	} else if stdin != nil {
+		out.Write(stdin.Bytes())
+	}
+	el := time.Since(start)
+	elapsed := float64(el.Microseconds()) / 1000.0
+	if res.ExitCode == 0 && (len(res.Stdout) > 0 || stdin != nil) {
+		// informational only, keeps stdout clean
+	}
+	res.Stderr += fmt.Sprintf("real %.2fms\n", elapsed)
+	return res
+}
+
+func biWhich(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	code := 0
+	for _, a := range args {
+		if p, err := execLookPath(a); err == nil {
+			out.WriteString(p)
+			out.WriteByte('\n')
+		} else {
+			code = 1
+		}
+	}
+	return Result{ExitCode: code}
+}
+
+// ---------------------------------------------------------------- files
+
+func biCat(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	if len(args) == 0 {
+		if stdin != nil {
+			out.Write(stdin.Bytes())
+		}
+		return Result{}
+	}
+	number, rest := hasFlag(args, "n")
+	lineNo := 1
+	for _, a := range rest {
+		data, err := r.CachedFile(a)
+		if err != nil {
+			return Result{ExitCode: 1, Err: "cat: " + err.Error(), Stderr: "cat: " + a + ": no such file\n"}
+		}
+		if number {
+			sc := bufio.NewScanner(bytes.NewReader(data))
+			sc.Buffer(make([]byte, 1<<20), 1<<20)
+			for sc.Scan() {
+				fmt.Fprintf(out, "%6d\t%s\n", lineNo, sc.Text())
+				lineNo++
+			}
+			continue
+		}
+		out.Write(data)
+	}
+	return Result{}
+}
+
+func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	long, rest := hasFlag(args, "l")
+	all, rest := hasFlag(rest, "a")
+	target := "."
+	if len(rest) > 0 {
+		target = rest[0]
+	}
+	abs, err := r.fence(target)
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return Result{ExitCode: 1, Err: "ls: " + err.Error(), Stderr: "ls: " + target + ": no such file\n"}
+	}
+	if !info.IsDir() {
+		out.WriteString(target + "\n")
+		return Result{}
+	}
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, e := range entries {
+		name := e.Name()
+		if !all && strings.HasPrefix(name, ".") {
+			continue
+		}
+		if long {
+			fi, _ := e.Info()
+			suffix := ""
+			if e.IsDir() {
+				suffix = "/"
+			}
+			size := int64(0)
+			mod := time.Time{}
+			if fi != nil {
+				size, mod = fi.Size(), fi.ModTime()
+			}
+			fmt.Fprintf(out, "%s %10d %s %s%s\n", mod.Format("01-02 15:04"), size, modeString(e.IsDir()), name, suffix)
+			continue
+		}
+		if e.IsDir() {
+			name += "/"
+		}
+		out.WriteString(name + "\n")
+	}
+	return Result{}
+}
+
+func modeString(isDir bool) string {
+	if isDir {
+		return "drwxr-xr-x"
+	}
+	return "-rw-r--r--"
+}
+
+func biStat(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	if len(args) == 0 {
+		return Result{ExitCode: 1, Err: "stat: missing operand"}
+	}
+	code := 0
+	for _, a := range args {
+		abs, err := r.fence(a)
+		if err != nil {
+			code = 1
+			continue
+		}
+		fi, err := os.Stat(abs)
+		if err != nil {
+			code = 1
+			fmt.Fprintf(out, "%s: no such file\n", a)
+			continue
+		}
+		fmt.Fprintf(out, "%s: size=%d mode=%s isdir=%v mtime=%s\n",
+			a, fi.Size(), fi.Mode().String(), fi.IsDir(), fi.ModTime().Format(time.RFC3339))
+	}
+	return Result{ExitCode: code}
+}
+
+func biRealpath(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	if len(args) == 0 {
+		return Result{ExitCode: 1, Err: "realpath: missing operand"}
+	}
+	abs, err := r.fence(args[0])
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	if real, e := filepath.EvalSymlinks(abs); e == nil {
+		abs = real
+	}
+	out.WriteString(abs)
+	out.WriteByte('\n')
+	return Result{}
+}
+
+func biMkdir(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, _ *bytes.Buffer) Result {
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		abs, err := r.fence(a)
+		if err != nil {
+			return Result{ExitCode: 1, Err: err.Error()}
+		}
+		if err := os.MkdirAll(abs, 0o755); err != nil {
+			return Result{ExitCode: 1, Err: err.Error()}
+		}
+	}
+	return Result{}
+}
+
+func biTouch(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, _ *bytes.Buffer) Result {
+	now := time.Now()
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		abs, err := r.fence(a)
+		if err != nil {
+			return Result{ExitCode: 1, Err: err.Error()}
+		}
+		if _, err := os.Stat(abs); err == nil {
+			os.Chtimes(abs, now, now)
+			continue
+		}
+		f, err := os.Create(abs)
+		if err != nil {
+			return Result{ExitCode: 1, Err: err.Error()}
+		}
+		f.Close()
+	}
+	return Result{}
+}
+
+func biRm(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, _ *bytes.Buffer) Result {
+	recursive, rest := hasFlag(args, "r")
+	if !recursive {
+		recursive, rest = hasFlag(rest, "rf")
+	}
+	force, rest := hasFlag(rest, "f")
+	for _, a := range rest {
+		if a == "-rf" || a == "-Rf" {
+			recursive, force = true, true
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		abs, err := r.fence(a)
+		if err != nil {
+			return Result{ExitCode: 1, Err: err.Error()}
+		}
+		if abs == r.Root {
+			return Result{ExitCode: 1, Err: "rm: refusing to remove the root fence"}
+		}
+		var rmErr error
+		if recursive {
+			rmErr = os.RemoveAll(abs)
+		} else {
+			rmErr = os.Remove(abs)
+		}
+		if rmErr != nil && !force {
+			return Result{ExitCode: 1, Err: "rm: " + rmErr.Error()}
+		}
+	}
+	return Result{}
+}
+
+func biCp(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, _ *bytes.Buffer) Result {
+	var paths []string
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			paths = append(paths, a)
+		}
+	}
+	if len(paths) < 2 {
+		return Result{ExitCode: 1, Err: "cp: need source and destination"}
+	}
+	dst, err := r.fence(paths[len(paths)-1])
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	for _, src := range paths[:len(paths)-1] {
+		s, err := r.fence(src)
+		if err != nil {
+			return Result{ExitCode: 1, Err: err.Error()}
+		}
+		data, err := os.ReadFile(s)
+		if err != nil {
+			return Result{ExitCode: 1, Err: "cp: " + err.Error()}
+		}
+		target := dst
+		if fi, err := os.Stat(dst); err == nil && fi.IsDir() {
+			target = filepath.Join(dst, filepath.Base(s))
+		}
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			return Result{ExitCode: 1, Err: "cp: " + err.Error()}
+		}
+	}
+	return Result{}
+}
+
+func biMv(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, _ *bytes.Buffer) Result {
+	var paths []string
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			paths = append(paths, a)
+		}
+	}
+	if len(paths) != 2 {
+		return Result{ExitCode: 1, Err: "mv: need source and destination"}
+	}
+	s, err := r.fence(paths[0])
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	d, err := r.fence(paths[1])
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	if fi, e := os.Stat(d); e == nil && fi.IsDir() {
+		d = filepath.Join(d, filepath.Base(s))
+	}
+	if err := os.Rename(s, d); err != nil {
+		return Result{ExitCode: 1, Err: "mv: " + err.Error()}
+	}
+	return Result{}
+}
+
+// ---------------------------------------------------------------- text
+
+func biHead(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	n := 10
+	var files []string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-n" && i+1 < len(args) {
+			if v, err := atoiSafe(args[i+1]); err == nil {
+				n = v
+			}
+			i++
+			continue
+		}
+		files = append(files, args[i])
+	}
+	data := fromFilesOrStdin(r, files, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "head: no input"}
+	}
+	lines := splitLines(data)
+	if n > len(lines) {
+		n = len(lines)
+	}
+	for _, l := range lines[:n] {
+		out.WriteString(l)
+		out.WriteByte('\n')
+	}
+	return Result{}
+}
+
+func biTail(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	n := 10
+	var files []string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-n" && i+1 < len(args) {
+			if v, err := atoiSafe(args[i+1]); err == nil {
+				n = v
+			}
+			i++
+			continue
+		}
+		files = append(files, args[i])
+	}
+	data := fromFilesOrStdin(r, files, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "tail: no input"}
+	}
+	lines := splitLines(data)
+	if n > len(lines) {
+		n = len(lines)
+	}
+	for _, l := range lines[len(lines)-n:] {
+		out.WriteString(l)
+		out.WriteByte('\n')
+	}
+	return Result{}
+}
+
+// biSlice prints an inclusive 1-based line range: slice 120-160 file.txt
+func biSlice(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	if len(args) == 0 {
+		return Result{ExitCode: 1, Err: "slice: usage: slice A-B [file]"}
+	}
+	startS, endS, ok := strings.Cut(args[0], "-")
+	if !ok {
+		return Result{ExitCode: 1, Err: "slice: range must be A-B"}
+	}
+	start, err1 := strconv.Atoi(startS)
+	end, err2 := strconv.Atoi(endS)
+	if err1 != nil || err2 != nil || start < 1 {
+		return Result{ExitCode: 1, Err: "slice: invalid range " + args[0]}
+	}
+	data := fromFilesOrStdin(r, args[1:], stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "slice: no input"}
+	}
+	lines := splitLines(data)
+	if start > len(lines) {
+		return Result{}
+	}
+	if end > len(lines) {
+		end = len(lines)
+	}
+	for i := start; i <= end; i++ {
+		out.WriteString(lines[i-1])
+		out.WriteByte('\n')
+	}
+	return Result{}
+}
+
+func biTac(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	data := fromFilesOrStdin(r, args, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "tac: no input"}
+	}
+	lines := splitLines(data)
+	for i := len(lines) - 1; i >= 0; i-- {
+		out.WriteString(lines[i])
+		out.WriteByte('\n')
+	}
+	return Result{}
+}
+
+func biNl(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	data := fromFilesOrStdin(r, args, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "nl: no input"}
+	}
+	for i, l := range splitLines(data) {
+		fmt.Fprintf(out, "%6d\t%s\n", i+1, l)
+	}
+	return Result{}
+}
+
+func biWc(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	onlyLines, rest := hasFlag(args, "l")
+	data := fromFilesOrStdin(r, rest, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "wc: no input"}
+	}
+	lines := bytes.Count(data, []byte("\n"))
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		lines++
+	}
+	if onlyLines {
+		fmt.Fprintf(out, "%d\n", lines)
+		return Result{}
+	}
+	fmt.Fprintf(out, "%d %d %d\n", lines, len(bytes.Fields(data)), len(data))
+	return Result{}
+}
+
+func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	var pattern string
+	var paths []string
+	ignoreCase := false
+	invert := false
+	countOnly := false
+	lineNums := true
+	fixed := false
+	var globFilter string
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-i":
+			ignoreCase = true
+		case a == "-v":
+			invert = true
+		case a == "-c" || a == "--count" || a == "--counts":
+			countOnly = true
+		case a == "-n":
+			lineNums = true
+		case a == "-N" || a == "--no-line-number":
+			lineNums = false
+		case a == "-F":
+			fixed = true
+		case a == "-g" || a == "--glob":
+			if i+1 < len(args) {
+				globFilter = args[i+1]
+				i++
+			}
+		case a == "-e" || a == "--regexp":
+			if i+1 < len(args) {
+				pattern = args[i+1]
+				i++
+			}
+		case strings.HasPrefix(a, "-"):
+			// ignore unknown short flags
+		default:
+			if pattern == "" && !fixed && len(paths) == 0 {
+				pattern = a
+			} else {
+				paths = append(paths, a)
+			}
+		}
+	}
+	if pattern == "" {
+		return Result{ExitCode: 2, Err: "grep: no pattern"}
+	}
+	var re *regexp.Regexp
+	var err error
+	if fixed {
+		re = regexp.MustCompile(regexp.QuoteMeta(pattern))
+	} else {
+		p := pattern
+		if ignoreCase {
+			p = "(?i)" + p
+		}
+		re, err = regexp.Compile(p)
+		if err != nil {
+			return Result{ExitCode: 2, Err: "grep: " + err.Error()}
+		}
+	}
+
+	type target struct {
+		label string
+		data  []byte
+	}
+	var targets []target
+
+	if len(paths) == 0 {
+		if stdin == nil {
+			return Result{ExitCode: 1, Err: "grep: no input"}
+		}
+		targets = append(targets, target{"(stdin)", stdin.Bytes()})
+	} else {
+		for _, p := range paths {
+			abs, ferr := r.fence(p)
+			if ferr != nil {
+				continue
+			}
+			fi, serr := os.Stat(abs)
+			if serr != nil {
+				continue
+			}
+			if fi.IsDir() {
+				files, _ := r.CachedTree(p)
+				for _, f := range files {
+					if globFilter != "" && !globMatch(globFilter, f) {
+						continue
+					}
+					if isBinaryName(f) {
+						continue
+					}
+					data, e := r.CachedFile(f)
+					if e != nil {
+						continue
+					}
+					targets = append(targets, target{f, data})
+				}
+				continue
+			}
+			data, e := r.CachedFile(p)
+			if e != nil {
+				continue
+			}
+			targets = append(targets, target{p, data})
+		}
+	}
+
+	matches := 0
+	for _, t := range targets {
+		lines := splitLines(t.data)
+		fileMatches := 0
+		for i, l := range lines {
+			hit := re.MatchString(l)
+			if invert {
+				hit = !hit
+			}
+			if !hit {
+				continue
+			}
+			fileMatches++
+			matches++
+			if countOnly {
+				continue
+			}
+			if len(targets) > 1 {
+				if lineNums {
+					fmt.Fprintf(out, "%s:%d:%s\n", t.label, i+1, l)
+				} else {
+					fmt.Fprintf(out, "%s:%s\n", t.label, l)
+				}
+				continue
+			}
+			if lineNums {
+				fmt.Fprintf(out, "%d:%s\n", i+1, l)
+			} else {
+				out.WriteString(l + "\n")
+			}
+		}
+		if countOnly && len(targets) > 1 {
+			fmt.Fprintf(out, "%s:%d\n", t.label, fileMatches)
+		} else if countOnly {
+			fmt.Fprintf(out, "%d\n", fileMatches)
+		}
+	}
+	if matches == 0 {
+		return Result{ExitCode: 1}
+	}
+	return Result{}
+}
+
+func globMatch(pattern, path string) bool {
+	ok, err := filepath.Match(pattern, filepath.Base(path))
+	if err == nil && ok {
+		return true
+	}
+	ok, err = filepath.Match(pattern, filepath.ToSlash(path))
+	return err == nil && ok
+}
+
+func isBinaryName(p string) bool {
+	switch strings.ToLower(filepath.Ext(p)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
+		".zip", ".gz", ".tar", ".exe", ".dll", ".so", ".dylib", ".woff", ".woff2", ".ttf":
+		return true
+	}
+	return false
+}
+
+// biFd lists files whose path matches a pattern (substring or glob).
+func biFd(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	pattern := ""
+	root := "."
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if pattern == "" {
+			pattern = a
+			continue
+		}
+		root = a
+	}
+	files, err := r.CachedTree(root)
+	if err != nil {
+		return Result{ExitCode: 1, Err: "fd: " + err.Error()}
+	}
+	n := 0
+	for _, f := range files {
+		hit := false
+		if pattern == "" {
+			hit = true
+		} else if strings.ContainsAny(pattern, "*?[") {
+			hit = globMatch(pattern, f)
+		} else {
+			hit = strings.Contains(strings.ToLower(f), strings.ToLower(pattern))
+		}
+		if hit {
+			out.WriteString(f + "\n")
+			n++
+		}
+	}
+	if n == 0 {
+		return Result{ExitCode: 1}
+	}
+	return Result{}
+}
+
+// biCount reports per-file match counts across a tree: count PATTERN [dir]
+func biCount(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	if len(args) == 0 {
+		return Result{ExitCode: 1, Err: "count: usage: count PATTERN [dir]"}
+	}
+	pattern := args[0]
+	root := "."
+	if len(args) > 1 {
+		root = args[1]
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return Result{ExitCode: 2, Err: "count: " + err.Error()}
+	}
+	files, err := r.CachedTree(root)
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	total, fileHits := 0, 0
+	for _, f := range files {
+		if isBinaryName(f) {
+			continue
+		}
+		data, e := r.CachedFile(f)
+		if e != nil {
+			continue
+		}
+		c := len(re.FindAllIndex(data, -1))
+		if c > 0 {
+			fileHits++
+			total += c
+			fmt.Fprintf(out, "%s:%d\n", f, c)
+		}
+	}
+	fmt.Fprintf(out, "TOTAL %d matches in %d files\n", total, fileHits)
+	return Result{}
+}
+
+// biOutline lists symbol declarations with path:line — the cheapest way for an
+// agent to see a codebase's shape without reading files.
+func biOutline(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	matchPattern := ""
+	var root string
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--match" && i+1 < len(args):
+			matchPattern = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "--match="):
+			matchPattern = strings.TrimPrefix(args[i], "--match=")
+		case !strings.HasPrefix(args[i], "-"):
+			root = args[i]
+		}
+	}
+	if root == "" {
+		root = "."
+	}
+	var re *regexp.Regexp
+	if matchPattern != "" {
+		var err error
+		re, err = regexp.Compile(matchPattern)
+		if err != nil {
+			return Result{ExitCode: 2, Err: "outline: " + err.Error()}
+		}
+	}
+	files, err := r.CachedTree(root)
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	decl := declRegex()
+	shown := 0
+	for _, f := range files {
+		ext := strings.ToLower(filepath.Ext(f))
+		if _, ok := decl[ext]; !ok {
+			continue
+		}
+		data, e := r.CachedFile(f)
+		if e != nil {
+			continue
+		}
+		for i, line := range splitLines(data) {
+			l := strings.TrimSpace(line)
+			if len(l) == 0 || len(l) > 200 {
+				continue
+			}
+			if !decl[ext].MatchString(line) {
+				continue
+			}
+			if re != nil && !re.MatchString(l) && !re.MatchString(f) {
+				continue
+			}
+			fmt.Fprintf(out, "%s:%d: %s\n", f, i+1, l)
+			shown++
+			if shown >= 400 {
+				fmt.Fprintf(out, "... truncated at 400 declarations\n")
+				return Result{}
+			}
+		}
+	}
+	if shown == 0 {
+		return Result{ExitCode: 1, Err: "outline: no declarations found"}
+	}
+	return Result{}
+}
+
+func declRegex() map[string]*regexp.Regexp {
+	return map[string]*regexp.Regexp{
+		".go":    regexp.MustCompile(`^(func|type|var|const)\s`),
+		".rs":    regexp.MustCompile(`^(pub\s+)?(async\s+)?(fn|struct|enum|trait|impl|mod|const|static)\s`),
+		".py":    regexp.MustCompile(`^(def|class|async\s+def)\s`),
+		".js":    regexp.MustCompile(`^(export\s+)?(async\s+)?(function|class|const|let|var)\s`),
+		".ts":    regexp.MustCompile(`^(export\s+)?(async\s+)?(function|class|interface|type|const|let|enum)\s`),
+		".tsx":   regexp.MustCompile(`^(export\s+)?(async\s+)?(function|class|interface|type|const|let|enum)\s`),
+		".jsx":   regexp.MustCompile(`^(export\s+)?(async\s+)?(function|class|const)\s`),
+		".java":  regexp.MustCompile(`^\s*(public|private|protected)?\s*(static\s+)?(final\s+)?(class|interface|enum|[\w<>\[\]]+\s+\w+\s*\()`),
+		".c":     regexp.MustCompile(`^[A-Za-z_][\w \*]*\s+\**\w+\s*\([^;]*$`),
+		".cpp":   regexp.MustCompile(`^[A-Za-z_][\w :\*&]*\s+\**\w+\s*\([^;]*$`),
+		".h":     regexp.MustCompile(`^(typedef|struct|enum|class)\s|^[A-Za-z_][\w \*]*\s+\**\w+\s*\([^;]*$`),
+		".rb":    regexp.MustCompile(`^\s*(def|class|module)\s`),
+		".sh":    regexp.MustCompile(`^[A-Za-z_]\w*\s*\(\)\s*\{`),
+		".swift": regexp.MustCompile(`^\s*(public\s+|private\s+)?(func|class|struct|enum|protocol|extension)\s`),
+		".kt":    regexp.MustCompile(`^\s*(public\s+|private\s+|internal\s+)?(fun|class|object|interface)\s`),
+	}
+}
+
+// ---------------------------------------------------------------- json / misc
+
+func biJSONKeys(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	data := fromFilesOrStdin(r, args, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "jsonkeys: no input"}
+	}
+	keys, err := topLevelKeys(data)
+	if err != nil {
+		return Result{ExitCode: 2, Err: "jsonkeys: " + err.Error()}
+	}
+	for _, k := range keys {
+		out.WriteString(k + "\n")
+	}
+	return Result{}
+}
+
+func biSeq(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	start, end, step := 1, 1, 1
+	switch len(args) {
+	case 1:
+		end, _ = strconv.Atoi(args[0])
+	case 2:
+		start, _ = strconv.Atoi(args[0])
+		end, _ = strconv.Atoi(args[1])
+	default:
+		if len(args) >= 3 {
+			start, _ = strconv.Atoi(args[0])
+			step, _ = strconv.Atoi(args[1])
+			end, _ = strconv.Atoi(args[2])
+		}
+	}
+	if step == 0 {
+		return Result{ExitCode: 2, Err: "seq: step cannot be zero"}
+	}
+	if step > 0 {
+		for i := start; i <= end; i += step {
+			fmt.Fprintf(out, "%d\n", i)
+		}
+	} else {
+		for i := start; i >= end; i += step {
+			fmt.Fprintf(out, "%d\n", i)
+		}
+	}
+	return Result{}
+}
+
+func biRev(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	data := fromFilesOrStdin(r, args, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "rev: no input"}
+	}
+	for _, l := range splitLines(data) {
+		rs := []rune(l)
+		for i, j := 0, len(rs)-1; i < j; i, j = i+1, j-1 {
+			rs[i], rs[j] = rs[j], rs[i]
+		}
+		out.WriteString(string(rs) + "\n")
+	}
+	return Result{}
+}
+
+func biUniq(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	count, rest := hasFlag(args, "c")
+	data := fromFilesOrStdin(r, rest, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "uniq: no input"}
+	}
+	lines := splitLines(data)
+	prev := ""
+	run := 0
+	flush := func() {
+		if run == 0 {
+			return
+		}
+		if count {
+			fmt.Fprintf(out, "%7d %s\n", run, prev)
+		} else {
+			out.WriteString(prev + "\n")
+		}
+	}
+	for _, l := range lines {
+		if l == prev {
+			run++
+			continue
+		}
+		flush()
+		prev, run = l, 1
+	}
+	flush()
+	return Result{}
+}
+
+func biTr(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	if len(args) < 2 {
+		return Result{ExitCode: 1, Err: "tr: usage: tr FROM TO"}
+	}
+	data := fromFilesOrStdin(r, args[2:], stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "tr: no input"}
+	}
+	from := []rune(args[0])
+	to := []rune(args[1])
+	m := make(map[rune]rune, len(from))
+	for i, c := range from {
+		if i < len(to) {
+			m[c] = to[i]
+		} else if len(to) > 0 {
+			m[c] = to[len(to)-1]
+		}
+	}
+	var sb strings.Builder
+	for _, c := range string(data) {
+		if rep, ok := m[c]; ok {
+			sb.WriteRune(rep)
+		} else {
+			sb.WriteRune(c)
+		}
+	}
+	out.WriteString(sb.String())
+	return Result{}
+}
+
+func biCut(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	delim := "\t"
+	fields := "1"
+	var paths []string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-d":
+			if i+1 < len(args) {
+				delim = args[i+1]
+				i++
+			}
+		case "-f":
+			if i+1 < len(args) {
+				fields = args[i+1]
+				i++
+			}
+		default:
+			paths = append(paths, args[i])
+		}
+	}
+	want := map[int]bool{}
+	for _, part := range strings.Split(fields, ",") {
+		part = strings.TrimSpace(part)
+		if a, b, ok := strings.Cut(part, "-"); ok {
+			s, _ := strconv.Atoi(a)
+			e, _ := strconv.Atoi(b)
+			if s == 0 {
+				s = 1
+			}
+			for k := s; k <= e; k++ {
+				want[k] = true
+			}
+			continue
+		}
+		if n, err := strconv.Atoi(part); err == nil {
+			want[n] = true
+		}
+	}
+	data := fromFilesOrStdin(r, paths, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "cut: no input"}
+	}
+	for _, l := range splitLines(data) {
+		parts := strings.Split(l, delim)
+		var picked []string
+		for i, p := range parts {
+			if want[i+1] {
+				picked = append(picked, p)
+			}
+		}
+		out.WriteString(strings.Join(picked, delim) + "\n")
+	}
+	return Result{}
+}
+
+func biSortWords(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	numeric, rest := hasFlag(args, "n")
+	reverse, rest := hasFlag(rest, "r")
+	data := fromFilesOrStdin(r, rest, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "sort: no input"}
+	}
+	lines := splitLines(data)
+	if numeric {
+		sort.SliceStable(lines, func(i, j int) bool {
+			a, _ := strconv.ParseFloat(strings.TrimSpace(lines[i]), 64)
+			b, _ := strconv.ParseFloat(strings.TrimSpace(lines[j]), 64)
+			return a < b
+		})
+	} else {
+		sort.Strings(lines)
+	}
+	if reverse {
+		for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+			lines[i], lines[j] = lines[j], lines[i]
+		}
+	}
+	for _, l := range lines {
+		out.WriteString(l + "\n")
+	}
+	return Result{}
+}
+
+func biRepeat(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	if len(args) < 2 {
+		return Result{ExitCode: 1, Err: "repeat: usage: repeat N TEXT"}
+	}
+	n, err := strconv.Atoi(args[0])
+	if err != nil || n < 0 {
+		return Result{ExitCode: 2, Err: "repeat: bad count"}
+	}
+	for i := 0; i < n; i++ {
+		out.WriteString(strings.Join(args[1:], " ") + "\n")
+	}
+	return Result{}
+}
+
+func biLen(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	data := fromFilesOrStdin(r, args, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "len: no input"}
+	}
+	fmt.Fprintf(out, "%d\n", len(data))
+	return Result{}
+}
+
+func biSum(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	data := fromFilesOrStdin(r, args, stdin)
+	if data == nil {
+		return Result{ExitCode: 1, Err: "sum: no input"}
+	}
+	total := 0.0
+	for _, f := range strings.Fields(string(data)) {
+		if v, err := strconv.ParseFloat(f, 64); err == nil {
+			total += v
+		}
+	}
+	fmt.Fprintf(out, "%g\n", total)
+	return Result{}
+}
+
+// ---------------------------------------------------------------- helpers
+
+func fromFilesOrStdin(r *Runner, paths []string, stdin *bytes.Buffer) []byte {
+	if len(paths) == 0 {
+		if stdin == nil {
+			return nil
+		}
+		return stdin.Bytes()
+	}
+	if paths[0] == "-" {
+		if stdin == nil {
+			return nil
+		}
+		return stdin.Bytes()
+	}
+	data, err := r.CachedFile(paths[0])
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func splitLines(data []byte) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	s := string(data)
+	s = strings.TrimSuffix(s, "\n")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "\n")
+}
+
+// execLookPath is a thin indirection so tests can stub it.
+var execLookPath = lookPath
+
+func lookPath(name string) (string, error) {
+	return lookPathImpl(name)
+}
+
+func biCopyTo(dst *bytes.Buffer, src io.Reader) {
+	io.Copy(dst, src)
+}
