@@ -67,6 +67,42 @@ samsh uninstall             # remove the samsh entry again
 
 `install` preserves every other key in the config, strips and re-attaches leading JSONC comments, and refuses to overwrite a config it cannot parse. `--only claude-code,cursor` targets a subset.
 
+### As a Go library
+
+The engine is importable. If you run a server that executes shell commands on
+behalf of callers — like [samcommand](https://github.com/samaidev/samcommand) —
+you can serve them in-process instead of spawning a shell per request:
+
+```go
+import "github.com/samaidev/samsh/samshcore"
+
+r := samshcore.NewRunner(samshcore.Options{
+    Root:    "/srv/work",   // filesystem fence
+    Timeout: 30 * time.Second,
+})
+defer samshcore.ClearCaches() // or keep the Runner alive for the process
+
+res := r.Run(ctx, "cat main.go | wc -l")
+fmt.Print(res.Stdout)
+```
+
+One `Runner` per process is the point: it keeps the caches warm and the working
+directory persistent, so repeated commands cost microseconds instead of a fork.
+
+Redirects, pipes, quoting and `cd` are implemented natively. Constructs the
+engine does not implement — `&&`, `;`, `$(...)`, backticks — are handed to a
+real shell by the engine itself, so `Run` always returns a faithful result
+rather than an error you have to detect.
+
+That is convenient, but note the cost: a command routed to the real shell pays
+a process spawn, exactly as before. If your server already owns a shell path,
+decline those commands up front (`samcommand` does this) instead of letting the
+engine spawn a shell you are also equipped to spawn — you would pay twice and
+inherit two different timeout policies.
+
+The public surface is deliberately small — `api.go` is the whole contract — so
+embedders cannot come to depend on internals.
+
 ### As a web distiller
 
 ```bash
