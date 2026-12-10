@@ -60,6 +60,16 @@ func (r *Runner) Cwd() string {
 	return r.CwdPath
 }
 
+// RunWithTimeout executes a command with an explicit timeout instead of the
+// Runner's default. It is the concurrency-safe entry point: nothing on the
+// Runner is mutated, so parallel callers (run_batch) cannot race.
+func (r *Runner) RunWithTimeout(ctx context.Context, line string, timeout time.Duration) Result {
+	start := time.Now()
+	res := r.runWithTimeout(ctx, line, timeout)
+	res.Millis = float64(time.Since(start).Microseconds()) / 1000.0
+	return res
+}
+
 // Run executes a command string and reports how long it took.
 func (r *Runner) Run(ctx context.Context, line string) Result {
 	start := time.Now()
@@ -69,12 +79,16 @@ func (r *Runner) Run(ctx context.Context, line string) Result {
 }
 
 func (r *Runner) run(ctx context.Context, line string) Result {
+	return r.runWithTimeout(ctx, line, r.Timeout)
+}
+
+func (r *Runner) runWithTimeout(ctx context.Context, line string, timeout time.Duration) Result {
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return Result{}
 	}
 	if needsRealShell(line) {
-		return r.runRealShell(ctx, line)
+		return r.runRealShellWithTimeout(ctx, line, timeout)
 	}
 	// Leading `cd`: handled in-process so the cwd persists across calls.
 	if rest, ok := stripCD(line); ok {
@@ -89,7 +103,7 @@ func (r *Runner) run(ctx context.Context, line string) Result {
 	var prev *bytes.Buffer
 	var last Result
 	for i, seg := range segments {
-		out, res := r.runSegment(ctx, seg, prev)
+		out, res := r.runSegmentWithTimeout(ctx, seg, prev, timeout)
 		last = res
 		if res.ExitCode != 0 && i < len(segments)-1 {
 			if out != nil {
@@ -152,6 +166,10 @@ func (r *Runner) doCD(target string) Result {
 
 // runSegment executes one pipeline stage: redirection, built-in, or external.
 func (r *Runner) runSegment(ctx context.Context, seg string, stdin *bytes.Buffer) (*bytes.Buffer, Result) {
+	return r.runSegmentWithTimeout(ctx, seg, stdin, r.Timeout)
+}
+
+func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *bytes.Buffer, timeout time.Duration) (*bytes.Buffer, Result) {
 	toks, err := tokenize(seg)
 	if err != nil {
 		return nil, Result{ExitCode: 2, Err: err.Error()}
@@ -172,7 +190,7 @@ func (r *Runner) runSegment(ctx context.Context, seg string, stdin *bytes.Buffer
 		res = fn(ctx, r, words[1:], stdin, &buf)
 		res.Builtin = name
 	} else {
-		out, code, stderr, err := r.execExternal(ctx, name, words[1:], stdin)
+		out, code, stderr, err := r.execExternalWithTimeout(ctx, name, words[1:], stdin, timeout)
 		res = Result{ExitCode: code, Stderr: stderr}
 		if err != nil {
 			res.Err = err.Error()
@@ -251,7 +269,11 @@ const pipeGrace = 150 * time.Millisecond
 // grandchild that inherited stdout and stays alive can therefore never hold us
 // hostage until a 25-60 s agent timeout.
 func (r *Runner) execExternal(ctx context.Context, name string, args []string, stdin *bytes.Buffer) ([]byte, int, string, error) {
-	cctx, cancel := context.WithTimeout(ctx, r.Timeout)
+	return r.execExternalWithTimeout(ctx, name, args, stdin, r.Timeout)
+}
+
+func (r *Runner) execExternalWithTimeout(ctx context.Context, name string, args []string, stdin *bytes.Buffer, timeout time.Duration) ([]byte, int, string, error) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(cctx, name, args...)
@@ -364,12 +386,12 @@ func pipeFromBytes(b []byte) (*os.File, error) {
 	return r, nil
 }
 
-func (r *Runner) runRealShell(ctx context.Context, line string) Result {
+func (r *Runner) runRealShellWithTimeout(ctx context.Context, line string, timeout time.Duration) Result {
 	shell, args := "/bin/sh", []string{"-c", line}
 	if isWindows() {
 		shell, args = "cmd", []string{"/c", line}
 	}
-	out, code, stderr, err := r.execExternal(ctx, shell, args, nil)
+	out, code, stderr, err := r.execExternalWithTimeout(ctx, shell, args, nil, timeout)
 	res := Result{Stdout: string(out), ExitCode: code, Stderr: stderr}
 	if err != nil {
 		res.Err = err.Error()

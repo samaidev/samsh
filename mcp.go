@@ -304,13 +304,16 @@ func (s *mcpServer) callTool(name string, a map[string]interface{}) (string, boo
 	return fmt.Sprintf("error: unknown tool %q", name), true
 }
 
+// runWithTimeout executes cmd with an explicit per-call timeout.
+//
+// It must NOT write s.runner.Timeout: runBatch calls this from several
+// goroutines at once, and mutating shared state there is a data race (caught
+// by CI's -race run). The timeout travels as a parameter instead, and the
+// Runner's stored default is left untouched.
 func (s *mcpServer) runWithTimeout(cmd string, timeout time.Duration) Result {
-	orig := s.runner.Timeout
-	s.runner.Timeout = timeout
-	defer func() { s.runner.Timeout = orig }()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+5*time.Second)
 	defer cancel()
-	return s.runner.Run(ctx, cmd)
+	return s.runner.RunWithTimeout(ctx, cmd, timeout)
 }
 
 type batchItem struct {

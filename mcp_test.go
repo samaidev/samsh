@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestHTMLToMarkdown(t *testing.T) {
@@ -273,4 +275,44 @@ func TestRunnerPersistsAcrossCalls(t *testing.T) {
 	if !strings.HasSuffix(strings.TrimSpace(text), "sub") {
 		t.Errorf("cwd did not persist across tool calls: %q", text)
 	}
+}
+
+// TestRunBatchDoesNotMutateSharedTimeout guards the data race CI's -race run
+// caught: runWithTimeout used to assign s.runner.Timeout on every call, so
+// parallel run_batch goroutines raced on it. The fix passes the timeout as a
+// parameter. This test asserts the observable contract.
+func TestRunBatchDoesNotMutateSharedTimeout(t *testing.T) {
+	srv := newMCPServer()
+	before := srv.runner.Timeout
+
+	out := srv.runBatch([]string{"echo a", "echo b", "echo c", "echo d"}, 5*time.Second)
+	if out == "" {
+		t.Fatal("runBatch returned nothing")
+	}
+	if srv.runner.Timeout != before {
+		t.Fatalf("runBatch mutated the shared default timeout: %s -> %s", before, srv.runner.Timeout)
+	}
+	for _, want := range []string{"a", "b", "c", "d"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("batch output missing %q: %s", want, out)
+		}
+	}
+}
+
+// TestConcurrentRunCalls stresses the runner from many goroutines so -race has
+// something to bite on. Under the old shared-mutable-Timeout design this fails.
+func TestConcurrentRunCalls(t *testing.T) {
+	srv := newMCPServer()
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			res := srv.runWithTimeout("echo ok", time.Duration(1000+i)*time.Millisecond)
+			if res.ExitCode != 0 {
+				t.Errorf("goroutine %d: exit %d", i, res.ExitCode)
+			}
+		}(i)
+	}
+	wg.Wait()
 }
