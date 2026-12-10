@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/samaidev/samsh/samshcore"
 	"io"
 	"os"
 	"sort"
@@ -44,10 +45,10 @@ const (
 )
 
 // mcpServer holds the long-lived state shared by every tool call: a single
-// Runner (so cwd and caches persist between calls) and a single Fetcher.
+// samshcore.Runner (so cwd and caches persist between calls) and a single samshcore.Fetcher.
 type mcpServer struct {
-	runner  *Runner
-	fetcher *Fetcher
+	runner  *samshcore.Runner
+	fetcher *samshcore.Fetcher
 	version string
 	mu      sync.Mutex
 	started time.Time
@@ -56,8 +57,20 @@ type mcpServer struct {
 
 func newMCPServer() *mcpServer {
 	return &mcpServer{
-		runner:  NewRunner(),
-		fetcher: NewFetcher(LoopbackOnly),
+		runner:  samshcore.NewRunner(samshcore.Options{}),
+		fetcher: samshcore.NewFetcher(samshcore.LoopbackOnly),
+		version: version,
+		started: time.Now(),
+	}
+}
+
+// newMCPServerWith builds a server around an existing runner. The MCP layer
+// owns no execution state of its own, so handing it a preconfigured runner is
+// how tests (and embedders) pin the fence, cwd and timeout.
+func newMCPServerWith(r *samshcore.Runner) *mcpServer {
+	return &mcpServer{
+		runner:  r,
+		fetcher: samshcore.NewFetcher(samshcore.LoopbackOnly),
 		version: version,
 		started: time.Now(),
 	}
@@ -66,8 +79,11 @@ func newMCPServer() *mcpServer {
 // cmdMCP runs the stdio MCP loop. MCP frames are newline-delimited JSON.
 func cmdMCP(args []string) int {
 	srv := newMCPServer()
-	if v := envOr("SAMSH_ROOT", ""); v != "" {
-		srv.runner.Root = v
+	// SAMSH_ROOT relocates the fence; the working directory must follow it,
+	// otherwise every relative path resolves against the launch directory and
+	// lands outside the fence (so built-ins refuse to touch it).
+	if v := samshcore.EnvOr("SAMSH_ROOT", ""); v != "" {
+		srv.runner = samshcore.NewRunner(samshcore.Options{Root: v})
 	}
 	in := bufio.NewReaderSize(os.Stdin, 1<<20)
 	out := bufio.NewWriter(os.Stdout)
@@ -309,8 +325,8 @@ func (s *mcpServer) callTool(name string, a map[string]interface{}) (string, boo
 // It must NOT write s.runner.Timeout: runBatch calls this from several
 // goroutines at once, and mutating shared state there is a data race (caught
 // by CI's -race run). The timeout travels as a parameter instead, and the
-// Runner's stored default is left untouched.
-func (s *mcpServer) runWithTimeout(cmd string, timeout time.Duration) Result {
+// samshcore.Runner's stored default is left untouched.
+func (s *mcpServer) runWithTimeout(cmd string, timeout time.Duration) samshcore.Result {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+5*time.Second)
 	defer cancel()
 	return s.runner.RunWithTimeout(ctx, cmd, timeout)
@@ -333,7 +349,7 @@ func (s *mcpServer) runBatch(cmds []string, timeout time.Duration) string {
 
 	var cdCmds, others []int
 	for i, c := range cmds {
-		if _, ok := stripCD(strings.TrimSpace(c)); ok {
+		if _, ok := samshcore.StripCD(strings.TrimSpace(c)); ok {
 			cdCmds = append(cdCmds, i)
 		} else {
 			others = append(others, i)
@@ -401,24 +417,21 @@ func (s *mcpServer) sessionTool(a map[string]interface{}) string {
 
 	switch action {
 	case "info", "":
-		entries, bytes, hits, misses := cacheStore.Stats()
-		pages := 0
-		pageCache.mu.Lock()
-		pages = len(pageCache.entries)
-		pageCache.mu.Unlock()
+		entries, bytes, hits, misses := samshcore.CacheStoreForTest().Stats()
+		pages := samshcore.PageCacheForTest().Len()
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "samsh %s\n", s.version)
 		fmt.Fprintf(&sb, "pwd:    %s\n", s.runner.Cwd())
 		fmt.Fprintf(&sb, "root:   %s (filesystem fence)\n", s.runner.Root)
 		fmt.Fprintf(&sb, "timeout: %s\n", s.runner.Timeout)
-		fmt.Fprintf(&sb, "builtins: %d\n", len(builtins))
+		fmt.Fprintf(&sb, "builtins: %d\n", samshcore.BuiltinCount())
 		fmt.Fprintf(&sb, "fs cache: %d entries, %d bytes, %d hits / %d misses\n", entries, bytes, hits, misses)
 		fmt.Fprintf(&sb, "page cache: %d pages\n", pages)
 		fmt.Fprintf(&sb, "calls:  %d since %s\n", s.calls, s.started.Format(time.RFC3339))
 		return sb.String()
 
 	case "cd":
-		res := s.runner.doCD(path)
+		res := s.runner.DoCD(path)
 		if res.ExitCode != 0 {
 			return "error: " + strings.TrimSpace(res.Stderr+res.Err)
 		}
@@ -438,14 +451,11 @@ func (s *mcpServer) sessionTool(a map[string]interface{}) string {
 
 	case "reset":
 		s.runner.CwdPath = s.runner.Root
-		cacheStore = NewFSCache(64 << 20)
+		samshcore.ClearCaches()
 		return "session reset: cwd=" + s.runner.Cwd()
 
 	case "cache_clear":
-		cacheStore = NewFSCache(64 << 20)
-		pageCache.mu.Lock()
-		pageCache.entries = make(map[string]*pageEntry)
-		pageCache.mu.Unlock()
+		samshcore.ClearCaches()
 		return "caches cleared"
 	}
 	return "error: unknown action " + action + " (use info, cd, root, reset, cache_clear)"
@@ -511,8 +521,8 @@ func parseLineRange(s string) (int, int, bool) {
 	if !ok {
 		return 0, 0, false
 	}
-	from, e1 := atoiSafe(fromS)
-	to, e2 := atoiSafe(toS)
+	from, e1 := samshcore.AtoiSafe(fromS)
+	to, e2 := samshcore.AtoiSafe(toS)
 	if e1 != nil || e2 != nil || from < 1 || to < from {
 		return 0, 0, false
 	}
@@ -526,7 +536,7 @@ func toInt(v interface{}) (int, bool) {
 	case int:
 		return n, true
 	case string:
-		i, err := atoiSafe(n)
+		i, err := samshcore.AtoiSafe(n)
 		return i, err == nil
 	}
 	return 0, false
@@ -535,7 +545,7 @@ func toInt(v interface{}) (int, bool) {
 // formatRun renders a single command result for the model.
 const maxToolOutput = 60000
 
-func formatRun(res Result) string {
+func formatRun(res samshcore.Result) string {
 	var sb strings.Builder
 	if res.Stdout != "" {
 		sb.WriteString(res.Stdout)

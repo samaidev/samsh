@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"github.com/samaidev/samsh/samshcore"
 	"os"
 	"runtime"
 	"strings"
@@ -13,7 +14,7 @@ import (
 // can see in ~1 second why fastsh-style runners matter.
 func cmdDoctor(args []string) int {
 	verbose := true
-	if q, _ := hasFlag(args, "q"); q {
+	if q, _ := samshcore.HasFlag(args, "q"); q {
 		verbose = false
 	}
 
@@ -22,13 +23,13 @@ func cmdDoctor(args []string) int {
 	fmt.Printf("os/arch: %s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Printf("cpus:    %d\n", runtime.NumCPU())
 
-	r := NewRunner()
+	r := samshcore.NewRunner(samshcore.Options{})
 	fmt.Printf("pwd:     %s\n", r.Cwd())
 	fmt.Printf("root:    %s (filesystem fence)\n", r.Root)
 	fmt.Printf("timeout: %s\n", r.Timeout)
-	fmt.Printf("builtins: %d\n", len(builtins))
+	fmt.Printf("builtins: %d\n", samshcore.BuiltinCount())
 	fmt.Printf("no-builtin override: %q\n", os.Getenv("SAMSH_NO_BUILTIN"))
-	fmt.Printf("fetch ttl: %s\n", envOr("SAMSH_FETCH_TTL", "3600"))
+	fmt.Printf("fetch ttl: %s\n", samshcore.EnvOr("SAMSH_FETCH_TTL", "3600"))
 
 	fmt.Println("\ndetected clients:")
 	found := 0
@@ -61,7 +62,7 @@ func cmdDoctor(args []string) int {
 
 	// 3. external process, for contrast
 	probe := "true"
-	if isWindows() {
+	if samshcore.IsWindows() {
 		probe = "cmd /c exit"
 	}
 	ms = benchN(5, func() { r.Run(ctx, probe) })

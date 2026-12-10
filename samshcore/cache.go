@@ -1,4 +1,4 @@
-package main
+package samshcore
 
 import (
 	"crypto/sha256"
@@ -176,3 +176,10 @@ func sha16(s string) string {
 	h := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(h[:])[:16]
 }
+
+// CacheStoreForTest exposes the filesystem cache for embedders and tests that
+// need to inspect or reset it. Not part of the stable API.
+func CacheStoreForTest() *FSCache { return cacheStore }
+
+// SetCacheStoreForTest replaces the filesystem cache. Tests only.
+func SetCacheStoreForTest(c *FSCache) { cacheStore = c }

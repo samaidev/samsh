@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/samaidev/samsh/samshcore"
 	"os"
 	"path/filepath"
 	"sort"
@@ -38,7 +39,7 @@ func detectClients() []clientSpec {
 	home := homeDir()
 	// Claude Desktop uses different roots per OS.
 	claudeDesktop := filepath.Join(cfg, "Claude", "claude_desktop_config.json")
-	if isWindows() {
+	if samshcore.IsWindows() {
 		claudeDesktop = filepath.Join(home, "AppData", "Roaming", "Claude", "claude_desktop_config.json")
 	} else if runtimeIsDarwin() {
 		claudeDesktop = filepath.Join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
@@ -70,7 +71,7 @@ func detectClients() []clientSpec {
 func runtimeIsDarwin() bool { return strings.Contains(strings.ToLower(fmt.Sprint(osName())), "darwin") }
 
 func osName() string {
-	if isWindows() {
+	if samshcore.IsWindows() {
 		return "windows"
 	}
 	if _, err := os.Stat("/System/Library"); err == nil {
@@ -93,8 +94,8 @@ func selfPath() string {
 
 // cmdInstall wires samsh into every detected client.
 func cmdInstall(args []string) int {
-	dryRun, args := hasFlag(args, "dry-run")
-	onlyS, args := splitFlag(args, "only")
+	dryRun, args := samshcore.HasFlag(args, "dry-run")
+	onlyS, args := samshcore.SplitFlag(args, "only")
 
 	only := map[string]bool{}
 	for _, id := range strings.Split(onlyS, ",") {

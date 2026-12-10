@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"github.com/samaidev/samsh/samshcore"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,21 +27,21 @@ func pathsAbs(p string) (string, error) {
 //	samsh run "cmd | cmd > file"
 //	samsh run -- argv...
 func cmdRun(args []string) int {
-	raw, _ := hasFlag(args, "raw") // accepted for CLI symmetry, unused here
+	raw, _ := samshcore.HasFlag(args, "raw") // accepted for CLI symmetry, unused here
 	_ = raw
-	maxCharsS, args := splitFlag(args, "max-chars")
+	maxCharsS, args := samshcore.SplitFlag(args, "max-chars")
 	quiet := os.Getenv("SAMSH_QUIET") == "1"
-	if q, rest := hasFlag(args, "q"); q {
+	if q, rest := samshcore.HasFlag(args, "q"); q {
 		quiet = true
 		args = rest
 	}
-	if q, rest := hasFlag(args, "quiet"); q {
+	if q, rest := samshcore.HasFlag(args, "quiet"); q {
 		quiet = true
 		args = rest
 	}
 	maxChars := 0
 	if maxCharsS != "" {
-		if n, err := atoiSafe(maxCharsS); err == nil {
+		if n, err := samshcore.AtoiSafe(maxCharsS); err == nil {
 			maxChars = n
 		}
 	}
@@ -58,16 +59,16 @@ func cmdRun(args []string) int {
 		return 2
 	}
 
-	r := NewRunner()
+	r := samshcore.NewRunner(samshcore.Options{})
 	ctx, cancel := context.WithTimeout(context.Background(), r.Timeout+5*time.Second)
 	defer cancel()
 
-	var res Result
+	var res samshcore.Result
 	switch {
 	case len(argv) == 1:
 		// One string: the classic `samsh run "cmd | cmd > file"` form.
 		res = r.Run(ctx, argv[0])
-	case looksLikeQuoted(strings.Join(argv, " ")):
+	case samshcore.LooksLikeQuoted(strings.Join(argv, " ")):
 		// Shell syntax present: join and let the tokenizer do its job.
 		res = r.Run(ctx, strings.Join(argv, " "))
 	default:
@@ -86,7 +87,7 @@ func cmdRun(args []string) int {
 	if res.Stderr != "" {
 		os.Stderr.WriteString(res.Stderr)
 	}
-	if res.Err != "" && isWindows() {
+	if res.Err != "" && samshcore.IsWindows() {
 		os.Stderr.WriteString("error: " + res.Err + "\n")
 	}
 	// Timing footnote goes to stderr only when interactive, so `| wc -l` is safe.
@@ -103,22 +104,22 @@ func cmdRun(args []string) int {
 func joinArgv(argv []string) string {
 	parts := make([]string, len(argv))
 	for i, a := range argv {
-		parts[i] = quoteToken(a)
+		parts[i] = samshcore.QuoteToken(a)
 	}
 	return strings.Join(parts, " ")
 }
 
 // cmdFetch implements `samsh fetch`.
 func cmdFetch(args []string) int {
-	raw, args := hasFlag(args, "raw")
-	maxCharsS, args := splitFlag(args, "max-chars")
-	sectionS, args := splitFlag(args, "section")
-	linesS, args := splitFlag(args, "lines")
-	findS, args := splitFlag(args, "find")
+	raw, args := samshcore.HasFlag(args, "raw")
+	maxCharsS, args := samshcore.SplitFlag(args, "max-chars")
+	sectionS, args := samshcore.SplitFlag(args, "section")
+	linesS, args := samshcore.SplitFlag(args, "lines")
+	findS, args := samshcore.SplitFlag(args, "find")
 
-	maxChars := InlineBudget
+	maxChars := samshcore.InlineBudget
 	if maxCharsS != "" {
-		n, err := atoiSafe(maxCharsS)
+		n, err := samshcore.AtoiSafe(maxCharsS)
 		if err != nil || n < 0 {
 			fmt.Fprintf(os.Stderr, "samsh fetch: bad --max-chars %q\n", maxCharsS)
 			return 2
@@ -132,7 +133,7 @@ func cmdFetch(args []string) int {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	f := NewFetcher(LoopbackOnly)
+	f := samshcore.NewFetcher(samshcore.LoopbackOnly)
 	doc, err := f.Fetch(ctx, args[0])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "samsh fetch: %v\n", err)

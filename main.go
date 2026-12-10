@@ -16,6 +16,7 @@ package main
 
 import (
 	"fmt"
+	"github.com/samaidev/samsh/samshcore"
 	"os"
 	"runtime"
 )
@@ -39,7 +40,7 @@ func main() {
 	case "mcp":
 		os.Exit(cmdMCP(args))
 	case "builtins":
-		printBuiltins()
+		samshcore.PrintBuiltins()
 	case "doctor":
 		os.Exit(cmdDoctor(args))
 	case "install":

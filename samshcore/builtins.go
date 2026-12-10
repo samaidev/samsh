@@ -1,4 +1,4 @@
-package main
+package samshcore
 
 import (
 	"bufio"
@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -69,6 +70,19 @@ func init() {
 		"jsonkeys": biJSONKeys,
 	}
 }
+
+// builtinNameList returns every built-in command name, sorted.
+func builtinNameList() []string {
+	names := make([]string, 0, len(builtins))
+	for n := range builtins {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// PrintBuiltins writes the built-in command list to stdout.
+func PrintBuiltins() { printBuiltins() }
 
 func printBuiltins() {
 	names := make([]string, 0, len(builtins))
@@ -1258,7 +1272,7 @@ func splitLines(data []byte) []string {
 var execLookPath = lookPath
 
 func lookPath(name string) (string, error) {
-	return lookPathImpl(name)
+	return exec.LookPath(name)
 }
 
 func biCopyTo(dst *bytes.Buffer, src io.Reader) {

@@ -1,4 +1,4 @@
-package main
+package samshcore
 
 import (
 	"bytes"
@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,25 +31,6 @@ type Runner struct {
 	Root    string        // filesystem fence for built-in file operations
 	CwdPath string        // logical cwd (always inside Root)
 	Timeout time.Duration // per external command timeout
-}
-
-// NewRunner builds a runner rooted at the process working directory.
-func NewRunner() *Runner {
-	root := os.Getenv("SAMSH_ROOT")
-	if root == "" {
-		root, _ = os.Getwd()
-	}
-	abs, err := filepath.Abs(root)
-	if err == nil {
-		root = abs
-	}
-	to := 30 * time.Second
-	if v := os.Getenv("SAMSH_TIMEOUT_MS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			to = time.Duration(n) * time.Millisecond
-		}
-	}
-	return &Runner{Root: root, CwdPath: root, Timeout: to}
 }
 
 // Cwd returns the logical working directory.

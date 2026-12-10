@@ -1,4 +1,4 @@
-package main
+package samshcore
 
 import (
 	"context"
@@ -224,7 +224,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*Document, error) {
 		return nil, err
 	}
 	req.Header.Set("User-Agent",
-		"Mozilla/5.0 (compatible; samsh/"+version+"; +https://github.com/samaidev/samsh)")
+		"Mozilla/5.0 (compatible; samsh/"+BuildVersion+"; +https://github.com/samaidev/samsh)")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "en,zh;q=0.8")
 
@@ -352,4 +352,14 @@ func (d *Document) Find(query string) (string, error) {
 		return "", fmt.Errorf("no match for %q", query)
 	}
 	return sb.String(), nil
+}
+
+// PageCacheForTest exposes the warm web page cache. Tests and embedders only.
+func PageCacheForTest() *PageCache { return pageCache }
+
+// Len reports how many pages are currently cached.
+func (c *PageCache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
 }
