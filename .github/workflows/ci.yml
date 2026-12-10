@@ -40,8 +40,18 @@ jobs:
       - name: vet
         run: go vet ./...
 
+      # The race detector is run on Linux only. On macOS arm64 runners the
+      # race-instrumented test binary is missing an LC_UUID load command, which
+      # makes dyld abort before any test executes ("missing LC_UUID load
+      # command" / "signal: abort trap"). That is a toolchain/runner
+      # incompatibility, not a defect in this repo, so macOS gets a normal run.
+      - name: test (race)
+        if: matrix.os == 'ubuntu-latest'
+        run: go test -race -count=1 ./...
+
       - name: test
-        run: go test -race ./...
+        if: matrix.os != 'ubuntu-latest'
+        run: go test -count=1 ./...
 
       - name: build
         shell: bash
