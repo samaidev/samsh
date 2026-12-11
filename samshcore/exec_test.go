@@ -281,3 +281,24 @@ func TestDefaultStaysFenced(t *testing.T) {
 		t.Fatalf("expected fence rejection, got %+v", res)
 	}
 }
+
+// On Windows `\` is a path separator, not an escape: an absolute path must
+// survive tokenization and reach the built-in intact.
+func TestWindowsBackslashPaths(t *testing.T) {
+	if !isWindows() {
+		t.Skip("windows only")
+	}
+	r := NewRunner(Options{Unrestricted: true})
+	dir := t.TempDir()
+	target := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(target, []byte("win\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := r.Run(context.Background(), "cat "+target)
+	if res.ExitCode != 0 || strings.TrimSpace(res.Stdout) != "win" {
+		t.Fatalf("backslash path mangled: %+v", res)
+	}
+	if cd := r.Run(context.Background(), "cd "+dir); cd.ExitCode != 0 {
+		t.Fatalf("cd with backslashes failed: %+v", cd)
+	}
+}
