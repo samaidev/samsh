@@ -69,8 +69,13 @@ wrote 19 bytes to notes.md
 ### As an MCP server
 
 ```bash
-samsh mcp   # newline-delimited JSON-RPC on stdio
+samsh mcp                   # newline-delimited JSON-RPC on stdio
+samsh mcp --unrestricted    # disable the root fence (desktop embedders)
 ```
+
+`--unrestricted` (or `SAMSH_UNRESTRICTED=1`) keeps the working-directory
+isolation for servers, but lets a local desktop application use absolute paths
+outside the workspace, as its operator expects.
 
 Only **four flat tools** — no `anyOf`/`oneOf` schema bloat, which several clients and their tool-schema compilers handle badly:
 
@@ -211,6 +216,7 @@ Reproduce: `go test ./...` includes `TestOrphanPipeDoesNotHang`, which fails if 
 | `SAMSH_FETCH_TTL` | `3600` | Warm page-cache lifetime, seconds |
 | `SAMSH_SSRF_ALLOW_CIDRS` | — | Extra CIDRs that `fetch` may reach |
 | `SAMSH_QUIET` | — | `1` suppresses the interactive timing footnote |
+| `SAMSH_UNRESTRICTED` | — | `1` disables the root fence in MCP mode (desktop embedders) |
 
 The timing footnote only prints to **stderr** in a terminal, so `samsh run 'x' > file` and `| wc -l` stay byte-clean.
 

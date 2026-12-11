@@ -5,7 +5,7 @@
 //
 //	samsh run "cmd"          one-shot command execution (pipe friendly)
 //	samsh fetch <url>        distill a web page into a compact structural map
-//	samsh mcp                MCP server over stdio (run / run_batch / session / fetch)
+//	samsh mcp [--unrestricted] MCP server over stdio (run / run_batch / session / fetch)
 //	samsh install [--dry-run] configure detected AI agents, add hooks + rules
 //	samsh uninstall          remove everything install added
 //	samsh doctor             print environment + self benchmark
@@ -22,7 +22,7 @@ import (
 )
 
 // version is stamped by the release build with -ldflags "-X main.version=..."
-var version = "0.3.0"
+var version = "0.3.1"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -64,7 +64,7 @@ USAGE
   samsh run [--raw] [--max-chars N] [-q] "command..."   run a command string
   samsh run -- <argv...>                              run an argv directly
   samsh fetch [--raw] [--max-chars N] <url>            distill a web page
-  samsh mcp                                           MCP server on stdio
+  samsh mcp [--unrestricted]                          MCP server on stdio
   samsh builtins                                      list built-in commands
   samsh doctor                                        environment + benchmark
   samsh install [--dry-run] [--only a,b]              wire up AI agents
@@ -78,5 +78,6 @@ ENVIRONMENT
   SAMSH_TIMEOUT_MS        per-command timeout for external commands (default 30000)
   SAMSH_FETCH_TTL         web cache ttl in seconds (default 3600)
   SAMSH_SSRF_ALLOW_CIDRS  extra CIDRs allowed for fetch (comma separated)
+  SAMSH_UNRESTRICTED      1 disables the root fence in MCP mode (desktop use)
 `)
 }

@@ -67,7 +67,7 @@ func NewRunner(o Options) *Runner {
 
 // BuildVersion is stamped by the release build. It is exported so embedding
 // applications can report which engine they carry.
-var BuildVersion = "0.3.0"
+var BuildVersion = "0.3.1"
 
 // Version returns the engine version.
 func Version() string { return BuildVersion }
