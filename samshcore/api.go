@@ -29,6 +29,12 @@ type Options struct {
 	Cwd string
 	// Timeout bounds a single external command. Zero means 30s.
 	Timeout time.Duration
+	// Unrestricted disables the Root fence: absolute paths outside Root and
+	// `cd` anywhere are allowed. Embedders that already police their own
+	// filesystem access (a desktop app whose operator is the user, e.g.
+	// PC Guy) need this: the fence is right for a multi-tenant server, wrong
+	// for a local tool where absolute paths are normal.
+	Unrestricted bool
 }
 
 // NewRunner builds a Runner from Options.
@@ -51,7 +57,7 @@ func NewRunner(o Options) *Runner {
 	if to <= 0 {
 		to = 30 * time.Second
 	}
-	return &Runner{Root: root, CwdPath: cwd, Timeout: to}
+	return &Runner{Root: root, CwdPath: cwd, Timeout: to, Unrestricted: o.Unrestricted}
 }
 
 // BuildVersion is stamped by the release build. It is exported so embedding

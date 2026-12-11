@@ -248,3 +248,36 @@ func TestFenceResolvesSimpleFilename(t *testing.T) {
 		t.Fatalf("CachedFile returned wrong content: %q", data)
 	}
 }
+
+// Unrestricted mode must let an embedder read/write outside Root — a desktop
+// app whose operator is the user, not a multi-tenant server.
+func TestUnrestrictedAllowsAbsoluteOutsideRoot(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	target := filepath.Join(outside, "a.txt")
+	if err := os.WriteFile(target, []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRunner(Options{Root: root, Unrestricted: true})
+	res := r.Run(context.Background(), "cat "+target)
+	if res.ExitCode != 0 || strings.Contains(res.Stderr, "fence") {
+		t.Fatalf("unrestricted cat failed: %+v", res)
+	}
+	if strings.TrimSpace(res.Stdout) != "hello" {
+		t.Fatalf("unexpected stdout %q", res.Stdout)
+	}
+	if cd := r.Run(context.Background(), "cd "+outside); cd.ExitCode != 0 {
+		t.Fatalf("unrestricted cd failed: %+v", cd)
+	}
+}
+
+// The default stays fenced.
+func TestDefaultStaysFenced(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	r := NewRunner(Options{Root: root})
+	res := r.Run(context.Background(), "cat "+filepath.Join(outside, "nope.txt"))
+	if !strings.Contains(res.Stderr, "fence") && !strings.Contains(res.Err, "fence") {
+		t.Fatalf("expected fence rejection, got %+v", res)
+	}
+}
