@@ -158,7 +158,7 @@ func TestRunBatchDoesNotMutateSharedTimeout(t *testing.T) {
 	srv := newMCPServerWith(testRunnerMCP(t))
 	before := srv.runner.Timeout
 
-	out := srv.runBatch([]string{"echo a", "echo b", "echo c", "echo d"}, 5*time.Second)
+	out := srv.runBatch([]string{"echo a", "echo b", "echo c", "echo d"}, 5*time.Second, "")
 	if out == "" {
 		t.Fatal("runBatch returned nothing")
 	}

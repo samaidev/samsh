@@ -51,15 +51,11 @@ func tokenize(s string) ([]string, error) {
 						cur.WriteByte(s[i+1])
 						i++
 						continue
-					case 'n':
-						cur.WriteByte('\n')
-						i++
-						continue
-					case 't':
-						cur.WriteByte('\t')
-						i++
-						continue
 					}
+					// `\n` and `\t` are NOT escapes inside double quotes -- a
+					// POSIX shell leaves them literal. Translating them silently
+					// turned every heredoc-style script into broken source; the
+					// rule is now: real newlines survive, `\n` stays two bytes.
 					cur.WriteByte(s[i])
 					continue
 				}

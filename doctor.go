@@ -31,6 +31,8 @@ func cmdDoctor(args []string) int {
 	fmt.Printf("no-builtin override: %q\n", os.Getenv("SAMSH_NO_BUILTIN"))
 	fmt.Printf("fetch ttl: %s\n", samshcore.EnvOr("SAMSH_FETCH_TTL", "3600"))
 
+	fmt.Println("\n" + samshcore.ShellHint())
+
 	fmt.Println("\ndetected clients:")
 	found := 0
 	for _, c := range detectClients() {

@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+// ErrTimedOut marks a result whose deadline expired. Callers should test it
+// with errors.Is: the wrapper still carries the duration for the message.
+var ErrTimedOut = errors.New("timed out")
+
 // Result is the outcome of one command.
 type Result struct {
 	Stdout   string  `json:"stdout"`
@@ -33,6 +37,10 @@ type Runner struct {
 	Timeout time.Duration // per external command timeout
 	// Unrestricted turns off the Root filesystem fence (see Options).
 	Unrestricted bool
+	// Shell forces the interpreter for lines that need a real shell, and for
+	// every line when cmd/powershell is forced (POSIX emulation would be a lie
+	// there). Empty or "auto" keeps the platform default.
+	Shell string
 }
 
 // Cwd returns the logical working directory.
@@ -69,6 +77,20 @@ func (r *Runner) runWithTimeout(ctx context.Context, line string, timeout time.D
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return Result{}
+	}
+	// `timeout 30 <cmd>`: consume the GNU prefix ourselves. On Windows the bare
+	// token would otherwise hit C:\Windows\System32\timeout.exe, which is the
+	// cmd sleep builtin and rejects the argument ("默认选项不允许超过 1 次").
+	if rest, d, ok := splitTimeoutPrefix(line); ok {
+		line = rest
+		if d > 0 {
+			timeout = d
+		}
+	}
+	// A forced cmd/powershell mode means the caller wants that interpreter's
+	// semantics for everything, not our POSIX-ish fast path.
+	if ForcedShellOnly(r.Shell) {
+		return r.runRealShellWithTimeout(ctx, line, timeout)
 	}
 	if needsRealShell(line) {
 		return r.runRealShellWithTimeout(ctx, line, timeout)
@@ -117,8 +139,35 @@ func (r *Runner) runWithTimeout(ctx context.Context, line string, timeout time.D
 func needsRealShell(line string) bool {
 	// `&&`, `||` and `;` are handled natively by runList; what still needs a
 	// real shell is command substitution and multi-line scripts.
-	return strings.Contains(line, "$(") || strings.Contains(line, "`") ||
-		strings.ContainsAny(line, "\n\r")
+	if strings.Contains(line, "$(") || strings.Contains(line, "`") {
+		return true
+	}
+	// A newline inside quotes is file content (`write a.txt "one\ntwo"` with a
+	// real break), not shell structure: forcing a shell there made the line
+	// run in /bin/sh, where the built-in did not exist.
+	return hasUnquotedNewline(line)
+}
+
+// hasUnquotedNewline reports whether the line breaks outside any quotes.
+func hasUnquotedNewline(line string) bool {
+	inSingle, inDouble := false, false
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '\n', '\r':
+			if !inSingle && !inDouble {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // runList executes a `&&` / `||` / `;` list with shell short-circuiting.
@@ -162,6 +211,11 @@ func stripCD(line string) (string, bool) {
 
 func (r *Runner) doCD(target string) Result {
 	target = strings.TrimSpace(target)
+	// `/c/govm` only works while the line is parsed as POSIX. Normalising it
+	// here keeps `cd /c/govm` and `cd C:/govm` equivalent on Windows.
+	if fixed, ok := normalizeMSYSPath(target); ok {
+		target = fixed
+	}
 	if target == "" || target == "~" {
 		target = r.Root
 	}
@@ -211,11 +265,21 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 		res = Result{ExitCode: code, Stderr: stderr}
 		if err != nil {
 			res.Err = err.Error()
+			res.TimedOut = errors.Is(err, ErrTimedOut)
 			if code == 0 {
 				res.ExitCode = 127
 			}
 		}
 		buf.Write(out)
+	}
+
+	if res.ExitCode != 0 && !strings.Contains(res.Stderr, "hint:") {
+		if h := hintFor(seg, res.ExitCode, res.Stderr); h != "" {
+			if res.Stderr != "" && !strings.HasSuffix(res.Stderr, "\n") {
+				res.Stderr += "\n"
+			}
+			res.Stderr += h
+		}
 	}
 
 	if redir != nil {
@@ -293,6 +357,12 @@ func (r *Runner) execExternalWithTimeout(ctx context.Context, name string, args 
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// On Windows `/c/govm` is not an absolute path: without this rewrite the
+	// child resolves it against the cwd and reports "no such file".
+	if fixed, ok := normalizeMSYSPath(name); ok {
+		name = fixed
+	}
+	args = rewriteMSYSArgs(args)
 	cmd := exec.CommandContext(cctx, name, args...)
 	cmd.Dir = r.Cwd()
 
@@ -360,7 +430,8 @@ func (r *Runner) execExternalWithTimeout(ctx context.Context, name string, args 
 	stderr := errBuf.snapshot()
 
 	if cctx.Err() == context.DeadlineExceeded {
-		return out, 124, string(stderr), fmt.Errorf("timed out after %s", r.Timeout)
+		// Report the deadline that actually fired, not the Runner default.
+		return out, 124, string(stderr), fmt.Errorf("%w after %s", ErrTimedOut, timeout)
 	}
 	if waitErr != nil {
 		var ee *exec.ExitError
@@ -404,16 +475,62 @@ func pipeFromBytes(b []byte) (*os.File, error) {
 }
 
 func (r *Runner) runRealShellWithTimeout(ctx context.Context, line string, timeout time.Duration) Result {
-	shell, args := "/bin/sh", []string{"-c", line}
-	if isWindows() {
-		shell, args = "cmd", []string{"/c", line}
-	}
+	shell, args := r.shellInvocation(line)
 	out, code, stderr, err := r.execExternalWithTimeout(ctx, shell, args, nil, timeout)
 	res := Result{Stdout: string(out), ExitCode: code, Stderr: stderr}
 	if err != nil {
 		res.Err = err.Error()
+		res.TimedOut = errors.Is(err, ErrTimedOut)
+	}
+	if code != 0 {
+		if h := hintFor(line, code, stderr); h != "" {
+			if res.Stderr != "" && !strings.HasSuffix(res.Stderr, "\n") {
+				res.Stderr += "\n"
+			}
+			res.Stderr += h
+		}
 	}
 	return res
+}
+
+// shellInvocation picks the interpreter for one line from the forced Shell
+// mode, falling back to the platform default.
+func (r *Runner) shellInvocation(line string) (string, []string) {
+	switch strings.ToLower(r.Shell) {
+	case "bash":
+		if isWindows() {
+			// Prefer a real POSIX shell; System32\bash.exe is the WSL launcher,
+			// which fails with UTF-16 noise when WSL is absent.
+			for _, cand := range []string{"C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files\\Git\\usr\\bin\\bash.exe", "bash"} {
+				if _, err := exec.LookPath(cand); err == nil {
+					return cand, []string{"-lc", line}
+				}
+			}
+			return "cmd", []string{"/c", line}
+		}
+		if _, err := exec.LookPath("bash"); err == nil {
+			return "bash", []string{"-c", line}
+		}
+		return "/bin/sh", []string{"-c", line}
+	case "sh":
+		if isWindows() {
+			for _, cand := range []string{"C:\\Program Files\\Git\\usr\\bin\\sh.exe", "sh"} {
+				if _, err := exec.LookPath(cand); err == nil {
+					return cand, []string{"-c", line}
+				}
+			}
+			return "cmd", []string{"/c", line}
+		}
+		return "/bin/sh", []string{"-c", line}
+	case "cmd":
+		return "cmd", []string{"/c", line}
+	case "powershell":
+		return "powershell", []string{"-NoProfile", "-Command", line}
+	}
+	if isWindows() {
+		return "cmd", []string{"/c", line}
+	}
+	return "/bin/sh", []string{"-c", line}
 }
 
 // fence resolves a user path and guarantees it stays under Root.

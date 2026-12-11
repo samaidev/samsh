@@ -68,6 +68,7 @@ func init() {
 		"repeat":   biRepeat,
 		"len":      biLen,
 		"jsonkeys": biJSONKeys,
+		"write":    biWrite,
 	}
 }
 
@@ -100,6 +101,62 @@ func printBuiltins() {
 	if len(names)%6 != 0 {
 		fmt.Println()
 	}
+}
+
+// ---------------------------------------------------------------- write
+
+// biWrite creates a file from its arguments (or from stdin) without going
+// through a shell.
+//
+//	write notes.md "line one
+//	line two"      -- real newlines survive
+//	write -a log.txt "more"          -- append
+//	cat x | write copy.txt           -- stdin when no content argument
+//
+// This is the supported answer to the heredoc trap: `\n` inside double quotes
+// is literal, so a generated script must carry real newlines or use `write`.
+func biWrite(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
+	appendMode := false
+	var rest []string
+	for _, a := range args {
+		if a == "-a" || a == "--append" {
+			appendMode = true
+			continue
+		}
+		rest = append(rest, a)
+	}
+	if len(rest) == 0 {
+		return Result{ExitCode: 2, Err: "usage: write [-a] PATH [CONTENT]"}
+	}
+	path := rest[0]
+	var data []byte
+	if len(rest) > 1 {
+		data = []byte(strings.Join(rest[1:], " "))
+	} else if stdin != nil {
+		data = stdin.Bytes()
+	}
+	abs, err := r.fence(path)
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	flag := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if appendMode {
+		flag = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	}
+	f, err := os.OpenFile(abs, flag, 0o644)
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	defer f.Close()
+	n, err := f.Write(data)
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	fmt.Fprintf(out, "wrote %d bytes to %s\n", n, path)
+	return Result{}
 }
 
 // ---------------------------------------------------------------- basics
