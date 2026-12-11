@@ -31,6 +31,8 @@ type Runner struct {
 	Root    string        // filesystem fence for built-in file operations
 	CwdPath string        // logical cwd (always inside Root)
 	Timeout time.Duration // per external command timeout
+	// Unrestricted turns off the Root filesystem fence (see Options).
+	Unrestricted bool
 }
 
 // Cwd returns the logical working directory.
@@ -133,7 +135,7 @@ func (r *Runner) doCD(target string) Result {
 		target = filepath.Join(r.Cwd(), target)
 	}
 	target = filepath.Clean(target)
-	if target != r.Root && !strings.HasPrefix(target, r.Root+string(os.PathSeparator)) {
+	if !r.Unrestricted && target != r.Root && !strings.HasPrefix(target, r.Root+string(os.PathSeparator)) {
 		return Result{ExitCode: 1, Stderr: "cd: path escapes root fence: " + target,
 			Err: "path escapes root fence"}
 	}
@@ -394,6 +396,9 @@ func (r *Runner) fence(p string) (string, error) {
 		p = filepath.Join(base, p)
 	}
 	p = filepath.Clean(p)
+	if r.Unrestricted {
+		return p, nil
+	}
 	root := filepath.Clean(r.Root)
 	if !withinRoot(p, root) {
 		return "", fmt.Errorf("path escapes root fence %q: %s", root, p)
