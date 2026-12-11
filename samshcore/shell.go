@@ -11,6 +11,10 @@ import (
 // tokenize splits a command line the way a POSIX shell would for the subset we
 // support: whitespace separation, single/double quotes, backslash escapes, and
 // the operator tokens | > >> 2> 2>>.
+// backslashEscapes reports whether `\` acts as an escape character. On POSIX
+// shells it does; on Windows it is the path separator and must stay literal.
+func backslashEscapes() bool { return !isWindows() }
+
 func tokenize(s string) ([]string, error) {
 	var toks []string
 	var cur strings.Builder
@@ -70,6 +74,13 @@ func tokenize(s string) ([]string, error) {
 			}
 		case '\\':
 			inTok = true
+			if !backslashEscapes() {
+				// Windows: `\` is a path separator, not an escape. Treating it
+				// as one turned `cat C:\Users\x` into `cat C:Usersx` and made
+				// every absolute path unusable for embedding desktop apps.
+				cur.WriteByte('\\')
+				continue
+			}
 			if i+1 < len(s) {
 				cur.WriteByte(s[i+1])
 				i++
