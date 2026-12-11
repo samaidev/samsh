@@ -29,6 +29,15 @@ func pathsAbs(p string) (string, error) {
 func cmdRun(args []string) int {
 	raw, _ := samshcore.HasFlag(args, "raw") // accepted for CLI symmetry, unused here
 	_ = raw
+	// --shell cmd|bash|powershell pins the interpreter instead of leaving the
+	// choice to platform detection: an agent that knows the host should not have
+	// to discover samsh's default by failing once.
+	shellFlag, args := samshcore.SplitFlag(args, "shell")
+	shell, shellErr := samshcore.NormalizeShell(shellFlag)
+	if shellErr != nil {
+		fmt.Fprintf(os.Stderr, "samsh run: %v\n", shellErr)
+		return 2
+	}
 	maxCharsS, args := samshcore.SplitFlag(args, "max-chars")
 	quiet := os.Getenv("SAMSH_QUIET") == "1"
 	if q, rest := samshcore.HasFlag(args, "q"); q {
@@ -59,7 +68,7 @@ func cmdRun(args []string) int {
 		return 2
 	}
 
-	r := samshcore.NewRunner(samshcore.Options{})
+	r := samshcore.NewRunner(samshcore.Options{Shell: shell})
 	ctx, cancel := context.WithTimeout(context.Background(), r.Timeout+5*time.Second)
 	defer cancel()
 

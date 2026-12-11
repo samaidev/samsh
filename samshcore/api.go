@@ -35,6 +35,10 @@ type Options struct {
 	// PC Guy) need this: the fence is right for a multi-tenant server, wrong
 	// for a local tool where absolute paths are normal.
 	Unrestricted bool
+	// Shell forces the interpreter: "" or "auto" (platform default), "bash",
+	// "sh", "cmd" or "powershell". cmd/powershell also disable the in-process
+	// fast path, because emulating their semantics would be wrong.
+	Shell string
 }
 
 // NewRunner builds a Runner from Options.
@@ -57,12 +61,13 @@ func NewRunner(o Options) *Runner {
 	if to <= 0 {
 		to = 30 * time.Second
 	}
-	return &Runner{Root: root, CwdPath: cwd, Timeout: to, Unrestricted: o.Unrestricted}
+	shell, _ := NormalizeShell(o.Shell)
+	return &Runner{Root: root, CwdPath: cwd, Timeout: to, Unrestricted: o.Unrestricted, Shell: shell}
 }
 
 // BuildVersion is stamped by the release build. It is exported so embedding
 // applications can report which engine they carry.
-var BuildVersion = "0.1.0"
+var BuildVersion = "0.3.0"
 
 // Version returns the engine version.
 func Version() string { return BuildVersion }
@@ -152,3 +157,11 @@ func StripCD(line string) (string, bool) { return stripCD(line) }
 // DoCD changes the runner's logical working directory, refusing to leave the
 // root fence.
 func (r *Runner) DoCD(target string) Result { return r.doCD(target) }
+
+// SplitTimeoutPrefix exposes the GNU `timeout DURATION` prefix parser so a host
+// application can honour the same deadline before handing a line to a Runner.
+func SplitTimeoutPrefix(line string) (string, time.Duration, bool) { return splitTimeoutPrefix(line) }
+
+// NormalizeMSYSPath rewrites `/c/dir` (or `/cygdrive/c/dir`) into `C:\\dir`
+// on Windows and reports whether it changed anything.
+func NormalizeMSYSPath(p string) (string, bool) { return normalizeMSYSPath(p) }

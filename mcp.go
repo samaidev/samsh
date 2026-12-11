@@ -215,10 +215,13 @@ func toolDefs() []map[string]any {
 			"name": "run",
 			"description": "Execute one shell command string and return its stdout, stderr and exit code. " +
 				"Same process across calls, so there is no shell startup cost. " +
-				"Supports pipes (|), redirects (> >>), quoting and a persistent cd.",
+				"Supports pipes (|), redirects (> >>), quoting and a persistent cd. " +
+				rulesText(),
 			"inputSchema": obj(map[string]any{
 				"command":    str("The command line to run."),
 				"timeout_ms": num("Optional per-call timeout in milliseconds (default 30000)."),
+				"shell": str("Optional interpreter override: auto (default), bash, sh, cmd or powershell. " +
+					"cmd/powershell are honoured for every command, bash/sh only for lines that need a real shell."),
 			}, "command"),
 			"annotations": map[string]any{
 				"_meta": map[string]any{"anthropic/alwaysLoad": true},
@@ -235,6 +238,7 @@ func toolDefs() []map[string]any {
 					"items":       map[string]any{"type": "string"},
 				},
 				"timeout_ms": num("Optional per-command timeout in milliseconds (default 30000)."),
+				"shell":      str("Optional interpreter override for every command in the batch: auto, bash, sh, cmd, powershell."),
 			}, "commands"),
 			"annotations": map[string]any{
 				"_meta": map[string]any{"anthropic/alwaysLoad": true},
@@ -283,13 +287,18 @@ func (s *mcpServer) callTool(name string, a map[string]interface{}) (string, boo
 		}
 	}
 
+	shell, shellErr := samshcore.NormalizeShell(stringArg(a, "shell"))
+	if shellErr != nil {
+		return "error: " + shellErr.Error(), true
+	}
+
 	switch name {
 	case "run":
 		cmd, _ := a["command"].(string)
 		if strings.TrimSpace(cmd) == "" {
 			return "error: missing required parameter \"command\"", true
 		}
-		return formatRun(s.runWithTimeout(cmd, timeout)), false
+		return formatRun(s.runAs(cmd, timeout, shell)), false
 
 	case "run_batch":
 		raw, ok := a["commands"].([]interface{})
@@ -305,7 +314,7 @@ func (s *mcpServer) callTool(name string, a map[string]interface{}) (string, boo
 		if len(cmds) == 0 {
 			return "error: \"commands\" contained no usable strings", true
 		}
-		return s.runBatch(cmds, timeout), false
+		return s.runBatch(cmds, timeout, shell), false
 
 	case "session":
 		return s.sessionTool(a), false
@@ -327,9 +336,20 @@ func (s *mcpServer) callTool(name string, a map[string]interface{}) (string, boo
 // by CI's -race run). The timeout travels as a parameter instead, and the
 // samshcore.Runner's stored default is left untouched.
 func (s *mcpServer) runWithTimeout(cmd string, timeout time.Duration) samshcore.Result {
+	return s.runAs(cmd, timeout, "")
+}
+
+// runAs is runWithTimeout with a per-call interpreter override.
+//
+// Runner is copied by value instead of mutated: runBatch fans out into several
+// goroutines and a shared field write would be a data race. Runner holds no
+// locks or channels -- only plain fields -- so a value copy is safe.
+func (s *mcpServer) runAs(cmd string, timeout time.Duration, shell string) samshcore.Result {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+5*time.Second)
 	defer cancel()
-	return s.runner.RunWithTimeout(ctx, cmd, timeout)
+	r := *s.runner
+	r.Shell = shell
+	return r.RunWithTimeout(ctx, cmd, timeout)
 }
 
 type batchItem struct {
@@ -344,7 +364,7 @@ type batchItem struct {
 
 // runBatch executes commands concurrently on the shared runner. Cwd-changing
 // commands are run sequentially first so a `cd` is visible to its siblings.
-func (s *mcpServer) runBatch(cmds []string, timeout time.Duration) string {
+func (s *mcpServer) runBatch(cmds []string, timeout time.Duration, shell string) string {
 	results := make([]batchItem, len(cmds))
 
 	var cdCmds, others []int
@@ -356,7 +376,7 @@ func (s *mcpServer) runBatch(cmds []string, timeout time.Duration) string {
 		}
 	}
 	for _, i := range cdCmds {
-		res := s.runWithTimeout(cmds[i], timeout)
+		res := s.runAs(cmds[i], timeout, shell)
 		results[i] = batchItem{
 			Cmd: cmds[i], Index: i, Code: res.ExitCode, Millis: res.Millis,
 			Stdout: res.Stdout, Stderr: res.Stderr, Err: res.Err,
@@ -369,7 +389,7 @@ func (s *mcpServer) runBatch(cmds []string, timeout time.Duration) string {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			res := s.runWithTimeout(cmds[i], timeout)
+			res := s.runAs(cmds[i], timeout, shell)
 			mu.Lock()
 			results[i] = batchItem{
 				Cmd: cmds[i], Index: i, Code: res.ExitCode, Millis: res.Millis,
@@ -593,4 +613,20 @@ func sortedKeys(m map[string]any) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// stringArg reads a string argument, tolerating clients that send null.
+func stringArg(a map[string]interface{}, key string) string {
+	if v, ok := a[key]; ok {
+		if sv, ok := v.(string); ok {
+			return sv
+		}
+	}
+	return ""
+}
+
+// rulesText is appended to the run tool description: the deterministic rules
+// an agent otherwise learns by failing once.
+func rulesText() string {
+	return " " + strings.ReplaceAll(samshcore.ShellHint(), "\n", " ")
 }

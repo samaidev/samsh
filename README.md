@@ -40,6 +40,32 @@ $ samsh run 'echo hi > out.txt'  # redirects work
 
 Pipes (`|`), redirects (`>` `>>`), quoting and `cd` are handled by samsh itself. Anything it does not emulate (`&&`, `;`, `$(...)`, backticks) automatically falls back to the real shell, so nothing silently breaks.
 
+### Deterministic rules (they used to be learned by failure)
+
+An agent driving a Windows host spent a third of its turns discovering these one by one. They are now rules, not surprises.
+
+| Do | Don't | Why |
+|---|---|---|
+| `C:/dir/file` | `/c/dir/file`, `/cygdrive/c/dir` | MSYS paths only resolve while the line is parsed as POSIX; samsh rewrites them on Windows, but scripts and quoted args can slip through |
+| `timeout 30 <cmd>` or `timeout_ms` | bare `timeout 30` with no command | on Windows `timeout.exe` is the cmd sleep builtin and rejects the argument; samsh consumes the prefix and enforces the deadline itself |
+| `write PATH "..."` (real newlines) | heredoc with `\n` | `\n` inside double quotes is literal, exactly as in bash; it is never expanded into a newline |
+| `wsl -d X -- bash -c "..."` | nested `sh -c "sh -c ..."` | every extra layer eats one round of escaping |
+| `run` with `shell=cmd\|bash\|powershell` | guessing the platform default | the interpreter is explicit instead of detected |
+
+`samsh doctor` prints the same table, `samsh run --shell cmd "dir"` pins the interpreter for one call, and a failed command now carries a hint (`hint: ...`) naming the fix instead of only an exit code.
+
+```bash
+$ samsh run --shell sh 'echo pinned'
+pinned
+
+$ samsh run 'timeout 5 echo fast'
+fast
+
+$ samsh run 'write notes.md "line one
+line two"'
+wrote 19 bytes to notes.md
+```
+
 ### As an MCP server
 
 ```bash
