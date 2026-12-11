@@ -302,3 +302,40 @@ func TestWindowsBackslashPaths(t *testing.T) {
 		t.Fatalf("cd with backslashes failed: %+v", cd)
 	}
 }
+
+// `&&` / `||` / `;` must run in-process with shell short-circuit semantics so
+// embedders never pay a shell spawn for a command list.
+func TestCommandLists(t *testing.T) {
+	r := NewRunner(Options{Root: t.TempDir()})
+	cases := []struct {
+		line string
+		want string
+		code int
+	}{
+		{"echo a && echo b", "b", 0},
+		{"false && echo no", "", 1},
+		{"false || echo fallback", "fallback", 0},
+		{"echo one; echo two", "two", 0},
+		{"echo 'a; b'", "a; b", 0},
+		{"echo \"x && y\"", "x && y", 0},
+	}
+	for _, c := range cases {
+		res := r.Run(context.Background(), c.line)
+		if strings.TrimSpace(res.Stdout) != c.want {
+			t.Errorf("%q → stdout %q, want %q (res %+v)", c.line, res.Stdout, c.want, res)
+		}
+	}
+	// `&&` must not run the right-hand side when the left fails.
+	res := r.Run(context.Background(), "false && echo no")
+	if strings.Contains(res.Stdout, "no") {
+		t.Fatalf("&& did not short-circuit: %+v", res)
+	}
+	if res.ExitCode != 1 {
+		t.Fatalf("exit code not propagated: %+v", res)
+	}
+	// A semicolon after a failing command still runs the next one.
+	res = r.Run(context.Background(), "false; echo after")
+	if !strings.Contains(res.Stdout, "after") {
+		t.Fatalf("; did not continue: %+v", res)
+	}
+}
