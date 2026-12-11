@@ -11,3 +11,6 @@
 # OS
 .DS_Store
 Thumbs.db
+
+# local scratch (probes, one-off scripts)
+/drafts/

@@ -244,7 +244,7 @@ func toolDefs() []map[string]any {
 			"name":        "session",
 			"description": "Inspect or change the samsh session: pwd, root fence, cwd, cache statistics and recent calls.",
 			"inputSchema": obj(map[string]any{
-				"action": str("One of: info, cd, root, reset, cache_clear."),
+				"action": str("One of: info, cd, root, reset, cache_clear, cache_sweep."),
 				"path":   str("Target path for action=cd or action=root."),
 			}, "action"),
 			"annotations": map[string]any{
@@ -426,7 +426,9 @@ func (s *mcpServer) sessionTool(a map[string]interface{}) string {
 		fmt.Fprintf(&sb, "timeout: %s\n", s.runner.Timeout)
 		fmt.Fprintf(&sb, "builtins: %d\n", samshcore.BuiltinCount())
 		fmt.Fprintf(&sb, "fs cache: %d entries, %d bytes, %d hits / %d misses\n", entries, bytes, hits, misses)
-		fmt.Fprintf(&sb, "page cache: %d pages\n", pages)
+		pc := samshcore.PageCacheForTest()
+		fmt.Fprintf(&sb, "page cache: %d pages, %d / %d bytes (LRU-bounded)\n",
+			pages, pc.Bytes(), samshcore.PageCacheBudget())
 		fmt.Fprintf(&sb, "calls:  %d since %s\n", s.calls, s.started.Format(time.RFC3339))
 		return sb.String()
 
@@ -457,8 +459,15 @@ func (s *mcpServer) sessionTool(a map[string]interface{}) string {
 	case "cache_clear":
 		samshcore.ClearCaches()
 		return "caches cleared"
+
+	case "cache_sweep":
+		// Drop only expired pages, keeping the still-warm working set. Useful
+		// for a resident server idling between bursts of fetches.
+		n := samshcore.PageCacheForTest().SweepExpired()
+		return fmt.Sprintf("swept %d expired pages; %d pages / %d bytes retained",
+			n, samshcore.PageCacheForTest().Len(), samshcore.PageCacheForTest().Bytes())
 	}
-	return "error: unknown action " + action + " (use info, cd, root, reset, cache_clear)"
+	return "error: unknown action " + action + " (use info, cd, root, reset, cache_clear, cache_sweep)"
 }
 
 func (s *mcpServer) fetchTool(u string, a map[string]interface{}) string {

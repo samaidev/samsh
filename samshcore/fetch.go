@@ -32,34 +32,147 @@ const (
 	maxRedirects  = 5
 )
 
+// maxPageCacheBytes bounds the warm page cache. A resident MCP server may fetch
+// tens of thousands of distinct URLs over its lifetime; without a byte ceiling
+// every one of them stays reachable for the full TTL and the heap only grows.
+// 32MB holds a few thousand distilled pages, which is far more than any single
+// working session revisits.
+const maxPageCacheBytes = 32 << 20
+
+// pageSweepInterval is how often expired entries are reclaimed. Expiry alone
+// does not free anything: an entry that is never looked up again would sit in
+// the map until the process exits, so eviction must not depend on a Get.
+const pageSweepInterval = time.Minute
+
 // PageCache stores distilled pages so repeated lookups are millisecond-cheap.
+// It is byte-bounded and evicts least-recently-used entries, mirroring FSCache.
 type PageCache struct {
-	mu      sync.Mutex
-	entries map[string]*pageEntry
+	mu        sync.Mutex
+	entries   map[string]*pageEntry
+	maxSize   int64
+	size      int64
+	lastSweep time.Time
 }
 
 type pageEntry struct {
-	doc     *Document
-	expires time.Time
+	doc      *Document
+	size     int64
+	expires  time.Time
+	lastUsed time.Time
 }
 
-var pageCache = &PageCache{entries: make(map[string]*pageEntry)}
+var pageCache = newPageCache(maxPageCacheBytes)
+
+func newPageCache(maxSize int64) *PageCache {
+	return &PageCache{
+		entries:   make(map[string]*pageEntry),
+		maxSize:   maxSize,
+		lastSweep: time.Now(),
+	}
+}
+
+// docSize approximates the retained footprint of a cached page. The two text
+// fields dominate; the rest is a small fixed struct overhead.
+func docSize(d *Document) int64 {
+	if d == nil {
+		return 0
+	}
+	return int64(len(d.Markdown) + len(d.Distilled) + len(d.URL) + len(d.Title) + 128)
+}
 
 func (c *PageCache) Get(key string) (*Document, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
-	if !ok || time.Now().After(e.expires) {
+	if !ok {
+		return nil, false
+	}
+	if time.Now().After(e.expires) {
+		c.size -= e.size
 		delete(c.entries, key)
 		return nil, false
 	}
+	e.lastUsed = time.Now()
 	return e.doc, true
 }
 
 func (c *PageCache) Put(key string, doc *Document, ttl time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[key] = &pageEntry{doc: doc, expires: time.Now().Add(ttl)}
+
+	now := time.Now()
+	if old, ok := c.entries[key]; ok {
+		c.size -= old.size
+		delete(c.entries, key)
+	}
+
+	size := docSize(doc)
+	// A single page larger than the whole budget is not worth caching: it would
+	// evict everything else and then be evicted itself.
+	if c.maxSize > 0 && size > c.maxSize {
+		return
+	}
+
+	c.sweepLocked(now)
+
+	// Evict expired entries first (free), then least-recently-used ones.
+	for c.maxSize > 0 && c.size+size > c.maxSize && len(c.entries) > 0 {
+		var victim string
+		var oldest time.Time
+		first := true
+		for k, e := range c.entries {
+			if first || e.lastUsed.Before(oldest) {
+				victim, oldest, first = k, e.lastUsed, false
+			}
+		}
+		c.size -= c.entries[victim].size
+		delete(c.entries, victim)
+	}
+
+	c.entries[key] = &pageEntry{doc: doc, size: size, expires: now.Add(ttl), lastUsed: now}
+	c.size += size
+}
+
+// sweepLocked drops expired entries. Called opportunistically from Put so a
+// long-lived process reclaims memory without needing a background goroutine
+// (and without keeping one alive after the last fetch).
+func (c *PageCache) sweepLocked(now time.Time) {
+	if now.Sub(c.lastSweep) < pageSweepInterval {
+		return
+	}
+	c.lastSweep = now
+	for k, e := range c.entries {
+		if now.After(e.expires) {
+			c.size -= e.size
+			delete(c.entries, k)
+		}
+	}
+}
+
+// SweepExpired removes expired entries immediately and reports how many went.
+// Embedders that idle between bursts can call this to release memory promptly
+// instead of waiting for the next Put.
+func (c *PageCache) SweepExpired() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	n := 0
+	for k, e := range c.entries {
+		if now.After(e.expires) {
+			c.size -= e.size
+			delete(c.entries, k)
+			n++
+		}
+	}
+	c.lastSweep = now
+	return n
+}
+
+// Bytes reports the approximate retained size of the cached pages.
+func (c *PageCache) Bytes() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.size
 }
 
 // Document is a fetched page in both raw and distilled form.
@@ -356,6 +469,10 @@ func (d *Document) Find(query string) (string, error) {
 
 // PageCacheForTest exposes the warm web page cache. Tests and embedders only.
 func PageCacheForTest() *PageCache { return pageCache }
+
+// PageCacheBudget reports the byte ceiling of the warm page cache, so an
+// embedder can show how much of the budget a resident process is using.
+func PageCacheBudget() int64 { return maxPageCacheBytes }
 
 // Len reports how many pages are currently cached.
 func (c *PageCache) Len() int {

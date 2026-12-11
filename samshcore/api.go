@@ -85,8 +85,14 @@ func CacheStats() (entries int, bytes int64, hits, misses int64) {
 // call between deployments so a redeploy never serves stale file contents.
 func ClearCaches() {
 	cacheStore = NewFSCache(64 << 20)
+	// Rebuild rather than just emptying the map: a bare map reset would leave
+	// maxSize at zero, silently turning the bounded cache into an unbounded one.
+	fresh := newPageCache(maxPageCacheBytes)
 	pageCache.mu.Lock()
-	pageCache.entries = make(map[string]*pageEntry)
+	pageCache.entries = fresh.entries
+	pageCache.maxSize = fresh.maxSize
+	pageCache.size = 0
+	pageCache.lastSweep = fresh.lastSweep
 	pageCache.mu.Unlock()
 }
 
