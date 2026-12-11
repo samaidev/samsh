@@ -201,3 +201,80 @@ func isWordByte(b byte) bool {
 func itoa(i int) string { return strconv.Itoa(i) }
 
 func errf(format string, a ...any) error { return fmt.Errorf(format, a...) }
+
+// listItem is one command list entry: the command line plus the operator that
+// precedes it ("", "&&", "||", ";").
+type listItem struct {
+	Op  string
+	Cmd string
+}
+
+// splitList splits a command line on top-level `&&`, `||` and `;` while
+// respecting quotes, so an embedder can run `a && b` without paying a shell
+// spawn. Pipes stay inside each item — splitPipelines handles those.
+func splitList(line string) ([]listItem, error) {
+	var items []listItem
+	op := ""
+	var cur strings.Builder
+	inSingle, inDouble := false, false
+	flush := func(next string) error {
+		cmd := strings.TrimSpace(cur.String())
+		if cmd == "" {
+			return errors.New("syntax error: empty command in list")
+		}
+		items = append(items, listItem{Op: op, Cmd: cmd})
+		cur.Reset()
+		op = next
+		return nil
+	}
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case inSingle:
+			cur.WriteByte(c)
+			if c == '\'' {
+				inSingle = false
+			}
+		case inDouble:
+			cur.WriteByte(c)
+			if c == '\\' && i+1 < len(line) {
+				i++
+				cur.WriteByte(line[i])
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+		case c == '\'':
+			inSingle = true
+			cur.WriteByte(c)
+		case c == '"':
+			inDouble = true
+			cur.WriteByte(c)
+		case c == '&' && i+1 < len(line) && line[i+1] == '&':
+			i++
+			if err := flush("&&"); err != nil {
+				return nil, err
+			}
+		case c == '|' && i+1 < len(line) && line[i+1] == '|':
+			i++
+			if err := flush("||"); err != nil {
+				return nil, err
+			}
+		case c == ';':
+			if err := flush(";"); err != nil {
+				return nil, err
+			}
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if inSingle || inDouble {
+		return nil, errors.New("syntax error: unterminated quote")
+	}
+	cmd := strings.TrimSpace(cur.String())
+	if cmd != "" {
+		items = append(items, listItem{Op: op, Cmd: cmd})
+	}
+	return items, nil
+}

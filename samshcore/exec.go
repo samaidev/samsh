@@ -73,6 +73,14 @@ func (r *Runner) runWithTimeout(ctx context.Context, line string, timeout time.D
 	if needsRealShell(line) {
 		return r.runRealShellWithTimeout(ctx, line, timeout)
 	}
+	// `a && b`, `a || b`, `a; b`: run each item in-process, short-circuiting
+	// like a shell. This keeps command lists off the shell-spawn path, which
+	// is where an agent spends most of its per-call latency.
+	if items, err := splitList(line); err != nil {
+		return Result{ExitCode: 2, Err: err.Error(), Stderr: err.Error()}
+	} else if len(items) > 1 || (len(items) == 1 && items[0].Op != "") {
+		return r.runList(ctx, items, timeout)
+	}
 	// Leading `cd`: handled in-process so the cwd persists across calls.
 	if rest, ok := stripCD(line); ok {
 		return r.doCD(rest)
@@ -107,9 +115,35 @@ func (r *Runner) runWithTimeout(ctx context.Context, line string, timeout time.D
 
 // needsRealShell reports whether the line uses syntax we do not emulate.
 func needsRealShell(line string) bool {
-	return strings.Contains(line, "&&") || strings.Contains(line, ";") ||
-		strings.Contains(line, "$(") || strings.Contains(line, "`") ||
-		strings.Contains(line, "||")
+	// `&&`, `||` and `;` are handled natively by runList; what still needs a
+	// real shell is command substitution and multi-line scripts.
+	return strings.Contains(line, "$(") || strings.Contains(line, "`") ||
+		strings.ContainsAny(line, "\n\r")
+}
+
+// runList executes a `&&` / `||` / `;` list with shell short-circuiting.
+func (r *Runner) runList(ctx context.Context, items []listItem, timeout time.Duration) Result {
+	var last Result
+	started := time.Now()
+	for i, it := range items {
+		switch it.Op {
+		case "&&":
+			if last.ExitCode != 0 {
+				continue
+			}
+		case "||":
+			if last.ExitCode == 0 {
+				continue
+			}
+		}
+		last = r.runWithTimeout(ctx, it.Cmd, timeout)
+		if last.TimedOut || ctx.Err() != nil {
+			break
+		}
+		_ = i
+	}
+	last.Millis = float64(time.Since(started).Microseconds()) / 1000.0
+	return last
 }
 
 // stripCD recognises lines that are *only* a `cd` invocation.
