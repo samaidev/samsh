@@ -257,7 +257,7 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 	name := words[0]
 	var res Result
 
-	if fn, ok := builtins[name]; ok && !builtinDisabled(name) {
+	if fn, ok := builtins[name]; ok && !builtinDisabled(name) && builtinHandles(name, words[1:]) {
 		res = fn(ctx, r, words[1:], stdin, &buf)
 		res.Builtin = name
 	} else {

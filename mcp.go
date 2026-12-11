@@ -76,15 +76,29 @@ func newMCPServerWith(r *samshcore.Runner) *mcpServer {
 	}
 }
 
-// cmdMCP runs the stdio MCP loop. MCP frames are newline-delimited JSON.
-func cmdMCP(args []string) int {
-	srv := newMCPServer()
+// newMCPRunner builds the long-lived Runner used by the stdio server.
+//
+// --unrestricted (or SAMSH_UNRESTRICTED=1) disables the root fence. A desktop
+// application whose operator is the user needs this: absolute paths outside
+// the workspace are normal there, while the fence is right for a multi-tenant
+// server. The fence stays on by default.
+func newMCPRunner(args []string) *samshcore.Runner {
+	unrestricted, _ := samshcore.HasFlag(args, "unrestricted")
+	if samshcore.EnvOr("SAMSH_UNRESTRICTED", "") == "1" {
+		unrestricted = true
+	}
 	// SAMSH_ROOT relocates the fence; the working directory must follow it,
 	// otherwise every relative path resolves against the launch directory and
 	// lands outside the fence (so built-ins refuse to touch it).
-	if v := samshcore.EnvOr("SAMSH_ROOT", ""); v != "" {
-		srv.runner = samshcore.NewRunner(samshcore.Options{Root: v})
-	}
+	return samshcore.NewRunner(samshcore.Options{
+		Root:         samshcore.EnvOr("SAMSH_ROOT", ""),
+		Unrestricted: unrestricted,
+	})
+}
+
+// cmdMCP runs the stdio MCP loop. MCP frames are newline-delimited JSON.
+func cmdMCP(args []string) int {
+	srv := newMCPServerWith(newMCPRunner(args))
 	in := bufio.NewReaderSize(os.Stdin, 1<<20)
 	out := bufio.NewWriter(os.Stdout)
 	defer out.Flush()

@@ -31,6 +31,37 @@ func testRunnerMCP(t *testing.T) *samshcore.Runner {
 	return samshcore.NewRunner(samshcore.Options{Root: dir, Timeout: 10 * time.Second})
 }
 
+// A desktop embedder needs absolute paths outside the fence. --unrestricted
+// (and SAMSH_UNRESTRICTED=1) must turn the fence off; the default stays fenced.
+func TestMCPUnrestrictedRunner(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	target := filepath.Join(outside, "x.txt")
+	if err := os.WriteFile(target, []byte("outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	free := newMCPServerWith(samshcore.NewRunner(samshcore.Options{Root: root, Unrestricted: true}))
+	text, isErr := free.callTool("run", map[string]any{"command": "cat " + target})
+	if isErr || !strings.Contains(text, "outside") {
+		t.Fatalf("unrestricted runner refused an absolute path: %q", text)
+	}
+
+	fenced := newMCPServerWith(samshcore.NewRunner(samshcore.Options{Root: root}))
+	text, _ = fenced.callTool("run", map[string]any{"command": "cat " + target})
+	if strings.Contains(text, "outside") {
+		t.Fatalf("fenced runner read outside its root: %q", text)
+	}
+
+	if r := newMCPRunner([]string{"--unrestricted"}); !r.Unrestricted {
+		t.Fatal("--unrestricted did not reach the runner")
+	}
+	t.Setenv("SAMSH_UNRESTRICTED", "1")
+	if r := newMCPRunner(nil); !r.Unrestricted {
+		t.Fatal("SAMSH_UNRESTRICTED=1 did not reach the runner")
+	}
+}
+
 func TestMCPInitialize(t *testing.T) {
 	srv := newMCPServerWith(testRunnerMCP(t))
 	req := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)

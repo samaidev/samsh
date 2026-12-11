@@ -196,6 +196,43 @@ func TestBuiltinDisable(t *testing.T) {
 	}
 }
 
+// Unsupported flags on a built-in must fall back to the real binary instead of
+// being read as a path. Supported shorthand such as `ls -1` and `head -1` must
+// still run in-process with the right meaning.
+func TestUnsupportedBuiltinFlagFallsBack(t *testing.T) {
+	if isWindows() {
+		t.Skip("needs coreutils ")
+	}
+	r := testRunner(t)
+	ctx := context.Background()
+
+	res := r.Run(ctx, "ls -R")
+	if res.Builtin != "" {
+		t.Fatalf("ls -R should fall back, ran built-in: %+v", res)
+	}
+	res = r.Run(ctx, "head -c 3 log.txt")
+	if res.Builtin != "" {
+		t.Fatalf("head -c should fall back, ran built-in: %+v", res)
+	}
+
+	res = r.Run(ctx, "ls -1")
+	if res.Builtin != "ls" || !strings.Contains(res.Stdout, "a.go") {
+		t.Fatalf("ls -1 = %+v", res)
+	}
+	res = r.Run(ctx, "head -1 log.txt")
+	if res.Builtin != "head" || strings.TrimSpace(res.Stdout) != "alpha 1" {
+		t.Fatalf("head -1 = %+v", res)
+	}
+	res = r.Run(ctx, "tail -1 log.txt")
+	if res.Builtin != "tail" || strings.TrimSpace(res.Stdout) != "gamma 3" {
+		t.Fatalf("tail -1 = %+v", res)
+	}
+	res = r.Run(ctx, "head -n1 log.txt")
+	if res.Builtin != "head" || strings.TrimSpace(res.Stdout) != "alpha 1" {
+		t.Fatalf("head -n1 = %+v", res)
+	}
+}
+
 func TestJSONKeys(t *testing.T) {
 	r := testRunner(t)
 	os.WriteFile(filepath.Join(r.Root, "d.json"), []byte(`{"b":1,"a":2}`), 0o644)

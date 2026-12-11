@@ -350,8 +350,30 @@ func biCat(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out
 }
 
 func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
-	long, rest := hasFlag(args, "l")
-	all, rest := hasFlag(rest, "a")
+	long, all := false, false
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			rest = append(rest, args[i+1:]...)
+			break
+		}
+		if len(a) > 1 && a[0] == '-' {
+			for _, c := range a[1:] {
+				switch c {
+				case 'l':
+					long = true
+				case 'a':
+					all = true
+				case '1': // one entry per line is the default output
+				default:
+					return Result{ExitCode: 2, Err: "ls: unsupported flag " + a}
+				}
+			}
+			continue
+		}
+		rest = append(rest, a)
+	}
 	target := "."
 	if len(rest) > 0 {
 		target = rest[0]
@@ -398,6 +420,77 @@ func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *byt
 		out.WriteString(name + "\n")
 	}
 	return Result{}
+}
+
+// headTailArgs parses `head`/`tail` arguments: -n N, -nN and the -N shorthand.
+// It returns n = -1 when a flag is not supported.
+func headTailArgs(args []string) (int, []string) {
+	n := 10
+	var files []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			files = append(files, args[i+1:]...)
+			break
+		}
+		if len(a) > 1 && a[0] == '-' {
+			if a == "-n" {
+				if i+1 >= len(args) {
+					return -1, nil
+				}
+				v, err := atoiSafe(args[i+1])
+				if err != nil {
+					return -1, nil
+				}
+				n = v
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "-n") {
+				v, err := atoiSafe(a[2:])
+				if err != nil {
+					return -1, nil
+				}
+				n = v
+				continue
+			}
+			if v, err := atoiSafe(a[1:]); err == nil {
+				n = v
+				continue
+			}
+			return -1, nil
+		}
+		files = append(files, a)
+	}
+	return n, files
+}
+
+// builtinHandles reports whether the built-in for name can run these arguments
+// faithfully. An unsupported flag returns false so the call falls back to the
+// real binary instead of reading the flag as a path or file name.
+func builtinHandles(name string, args []string) bool {
+	switch name {
+	case "ls":
+		for _, a := range args {
+			if a == "--" {
+				return true
+			}
+			if len(a) > 1 && a[0] == '-' {
+				for _, c := range a[1:] {
+					switch c {
+					case 'l', 'a', '1':
+					default:
+						return false
+					}
+				}
+			}
+		}
+		return true
+	case "head", "tail":
+		n, _ := headTailArgs(args)
+		return n >= 0
+	}
+	return true
 }
 
 func modeString(isDir bool) string {
@@ -583,17 +676,9 @@ func biMv(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, _ *bytes
 // ---------------------------------------------------------------- text
 
 func biHead(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
-	n := 10
-	var files []string
-	for i := 0; i < len(args); i++ {
-		if args[i] == "-n" && i+1 < len(args) {
-			if v, err := atoiSafe(args[i+1]); err == nil {
-				n = v
-			}
-			i++
-			continue
-		}
-		files = append(files, args[i])
+	n, files := headTailArgs(args)
+	if n < 0 {
+		return Result{ExitCode: 2, Err: "head: unsupported flag"}
 	}
 	data := fromFilesOrStdin(r, files, stdin)
 	if data == nil {
@@ -611,17 +696,9 @@ func biHead(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 }
 
 func biTail(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
-	n := 10
-	var files []string
-	for i := 0; i < len(args); i++ {
-		if args[i] == "-n" && i+1 < len(args) {
-			if v, err := atoiSafe(args[i+1]); err == nil {
-				n = v
-			}
-			i++
-			continue
-		}
-		files = append(files, args[i])
+	n, files := headTailArgs(args)
+	if n < 0 {
+		return Result{ExitCode: 2, Err: "tail: unsupported flag"}
 	}
 	data := fromFilesOrStdin(r, files, stdin)
 	if data == nil {
