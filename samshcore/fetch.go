@@ -52,13 +52,19 @@ type PageCache struct {
 	maxSize   int64
 	size      int64
 	lastSweep time.Time
+	clock     uint64 // monotonic recency counter, guarded by mu
 }
 
 type pageEntry struct {
-	doc      *Document
-	size     int64
-	expires  time.Time
-	lastUsed time.Time
+	doc     *Document
+	size    int64
+	expires time.Time
+	// seq orders recency. A wall-clock timestamp is not enough: Windows' clock
+	// granularity is ~15.6ms, so a burst of operations can all land on the same
+	// tick and become indistinguishable, making eviction pick an arbitrary
+	// victim (including a page that was just read). A monotonic counter breaks
+	// ties deterministically on every platform.
+	seq uint64
 }
 
 var pageCache = newPageCache(maxPageCacheBytes)
@@ -92,7 +98,8 @@ func (c *PageCache) Get(key string) (*Document, bool) {
 		delete(c.entries, key)
 		return nil, false
 	}
-	e.lastUsed = time.Now()
+	c.clock++
+	e.seq = c.clock
 	return e.doc, true
 }
 
@@ -118,18 +125,19 @@ func (c *PageCache) Put(key string, doc *Document, ttl time.Duration) {
 	// Evict expired entries first (free), then least-recently-used ones.
 	for c.maxSize > 0 && c.size+size > c.maxSize && len(c.entries) > 0 {
 		var victim string
-		var oldest time.Time
+		var lowest uint64
 		first := true
 		for k, e := range c.entries {
-			if first || e.lastUsed.Before(oldest) {
-				victim, oldest, first = k, e.lastUsed, false
+			if first || e.seq < lowest {
+				victim, lowest, first = k, e.seq, false
 			}
 		}
 		c.size -= c.entries[victim].size
 		delete(c.entries, victim)
 	}
 
-	c.entries[key] = &pageEntry{doc: doc, size: size, expires: now.Add(ttl), lastUsed: now}
+	c.clock++
+	c.entries[key] = &pageEntry{doc: doc, size: size, expires: now.Add(ttl), seq: c.clock}
 	c.size += size
 }
 

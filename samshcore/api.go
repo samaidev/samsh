@@ -93,6 +93,7 @@ func ClearCaches() {
 	pageCache.maxSize = fresh.maxSize
 	pageCache.size = 0
 	pageCache.lastSweep = fresh.lastSweep
+	pageCache.clock = 0
 	pageCache.mu.Unlock()
 }
 
