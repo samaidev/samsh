@@ -1,6 +1,7 @@
 package samshcore
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -161,6 +162,9 @@ type varCtx struct {
 	// silently a no-op that also swallowed the rest of the line: `x=5; echo $x`
 	// printed an empty line, so agents writing `DIR=/tmp; cd $DIR` broke.
 	vars map[string]string
+	// runner lets `$( … )` run a sub-command in this same shell state
+	// (cwd, variables, $?).
+	runner *Runner
 }
 
 // expandWords performs the shell's parameter expansion on already-tokenized
@@ -209,7 +213,8 @@ func expandWordsQ(words []string, quoted []bool, vc *varCtx) []string {
 // no home directory / it is emulated" (the on-device "~ 不展开" report).
 // `~user` is left untouched (we have no passwd lookup worth trusting).
 func expandTilde(s string) string {
-	if s != "~" && !strings.HasPrefix(s, "~/") {
+	// Windows 上 `~\AppData` 也是路径分隔符写法，两种都要认。
+	if s != "~" && !strings.HasPrefix(s, "~/") && !strings.HasPrefix(s, "~\\") {
 		return s
 	}
 	home := os.Getenv("HOME")
@@ -230,6 +235,7 @@ func expandString(s string, vc *varCtx) string {
 	if !strings.ContainsAny(s, "$\x00") {
 		return s
 	}
+	s = expandSubstitutions(s, vc)
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
@@ -663,4 +669,70 @@ func shellGlobMatch(pat, s string) bool {
 		return false
 	}
 	return re.MatchString(s)
+}
+
+// expandSubstitutions handles `$( … )` and `$(( … ))` before variable
+// expansion. [v0.3.9] These used to be handed to the system shell; on Windows
+// that meant cmd.exe printing its banner instead of the value, so an agent's
+// `echo "$(git rev-parse HEAD)"` returned a banner.
+func expandSubstitutions(s string, vc *varCtx) string {
+	if !strings.Contains(s, "$(") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '$' || i+1 >= len(s) || s[i+1] != '(' {
+			b.WriteByte(s[i])
+			continue
+		}
+		// 算术：`$(( … ))`
+		if i+2 < len(s) && s[i+2] == '(' {
+			end := matchParen(s, i+1)
+			if end < 0 {
+				b.WriteString(s[i:])
+				break
+			}
+			inner := s[i+3 : end-1]
+			if v, err := expandArith(exprExpandVars(inner, vc), vc); err == nil {
+				b.WriteString(v)
+			}
+			i = end
+			continue
+		}
+		end := matchParen(s, i+1)
+		if end < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		inner := s[i+2 : end]
+		if vc != nil && vc.runner != nil {
+			res := vc.runner.Run(context.Background(), inner)
+			b.WriteString(strings.TrimRight(res.Stdout, "\n"))
+		}
+		i = end
+	}
+	return b.String()
+}
+
+// exprExpandVars expands plain `$NAME` inside an arithmetic expression so
+// `$((n*2))` works (POSIX allows bare names too, handled by expandArith).
+func exprExpandVars(s string, vc *varCtx) string {
+	return expandString(s, vc)
+}
+
+// matchParen returns the index of the `)` matching the `(` at open.
+func matchParen(s string, open int) int {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }

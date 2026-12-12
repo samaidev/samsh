@@ -464,7 +464,6 @@ func TestFDDupEndToEndNoJunkFile(t *testing.T) {
 	}
 }
 
-
 func TestFenceDevNullAndRootSlash(t *testing.T) {
 	ctx := context.Background()
 
@@ -623,12 +622,18 @@ func TestLsLongGNUOrder(t *testing.T) {
 	}
 }
 
-// [v0.3.6] GNU find 的参数不能被内置 fd 式解析静默吃掉。
-func TestFindDelegatesGNU(t *testing.T) {
+// [v0.3.9] GNU find 谓词改由内置可移植实现处理：Windows 上没有 GNU find，
+// PATH 里的 find.exe 是"在文件里搜字符串"，委派等于静默错结果。
+func TestFindHandlesGNUInline(t *testing.T) {
 	if !builtinHandles("find", []string{".", "-name", "*.go"}) {
-		return // 交给外部 find：正确
+		t.Fatal("-name 必须走内置可移植实现")
 	}
-	t.Fatal("GNU find must not be handled by the built-in")
+	if !builtinHandles("find", []string{".", "-maxdepth", "1", "-type", "f"}) {
+		t.Fatal("-maxdepth/-type 必须走内置")
+	}
+	if builtinHandles("find", []string{".", "-exec", "echo", "{}", ";"}) {
+		t.Fatal("-exec 必须交系统 find（超出内置子集）")
+	}
 }
 
 // TestTildeExpansion — [v0.3.7] a leading ~ / ~/… must resolve to $HOME.
@@ -702,5 +707,106 @@ func TestV038DiffRegressions(t *testing.T) {
 	// 9. 双引号里的变量仍要展开（splitPipelines 重引号不能改成单引号）
 	if got := run(`echo "x $HOME"`).Stdout; strings.Contains(got, "$HOME") {
 		t.Errorf("quoted var not expanded: %q", got)
+	}
+}
+
+// [v0.3.9] Windows/macOS 真机上暴露的一批：这些命令在 Windows 上根本不存在
+// （printf/awk/diff/sha256sum/test/find/sed），在 macOS 上是 BSD 变体
+// （sed -i 报 invalid command code）。全部按 POSIX 语义内置，三平台一致。
+func TestV039PortableCore(t *testing.T) {
+	dir := t.TempDir()
+	r := NewRunner(Options{Root: dir})
+	run := func(cmd string) Result { return r.Run(context.Background(), cmd) }
+
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a.txt", "alpha 1\nbeta 2\ngamma 3\n")
+
+	cases := []struct{ cmd, want string }{
+		{`printf "%s-%s\n" a b`, "a-b\n"},
+		{`printf "x\ny\n" | tail -1`, "y\n"},
+		{`awk '{print $2}' a.txt`, "1\n2\n3\n"},
+		{`awk -F" " '{print $1}' a.txt`, "alpha\nbeta\ngamma\n"},
+		{`awk '{print NF}' a.txt`, "2\n2\n2\n"},
+		{`sed -n "1,2p" a.txt`, "alpha 1\nbeta 2\n"},
+		{`sed "s/alpha/A/" a.txt`, "A 1\nbeta 2\ngamma 3\n"},
+		{`sed "s/\([a-z]*\) \([0-9]\)/\2-\1/" a.txt`, "1-alpha\n2-beta\n3-gamma\n"},
+		{`find . -name "*.txt"`, "./a.txt\n"},
+		{`find . -maxdepth 1 -type f -name "a*"`, "./a.txt\n"},
+		{`[ -f a.txt ] && echo file`, "file\n"},
+		{`[ 3 -gt 2 ] && echo gt`, "gt\n"},
+		{`[ "a" != "b" ] && echo ne`, "ne\n"},
+		{`test -z "" && echo empty`, "empty\n"},
+		{`echo $((1+2))`, "3\n"},
+		{`echo "n=$((3*4))"`, "n=12\n"},
+		{`echo "$(echo nested)"`, "nested\n"},
+		{`for f in a.txt b.txt; do echo "F=$f"; done`, "F=a.txt\nF=b.txt\n"},
+		{`if [ -f a.txt ]; then echo has; fi`, "has\n"},
+		{`if [ -f nope ]; then echo a; else echo b; fi`, "b\n"},
+	}
+	for _, c := range cases {
+		if got := run(c.cmd).Stdout; got != c.want {
+			t.Errorf("%s\n got %q\nwant %q", c.cmd, got, c.want)
+		}
+	}
+
+	// diff：相同返回 0，不同返回 1
+	if res := run(`cp a.txt b.txt; diff a.txt b.txt`); res.ExitCode != 0 {
+		t.Errorf("diff same: rc=%d %q", res.ExitCode, res.Stdout)
+	}
+	write("c.txt", "alpha 1\n")
+	if res := run(`diff a.txt c.txt`); res.ExitCode != 1 {
+		t.Errorf("diff differ: rc=%d", res.ExitCode)
+	}
+	// 校验和：与 Go 标准库一致
+	sum := run(`sha256sum a.txt`).Stdout
+	if len(strings.Fields(sum)) != 2 || len(strings.Fields(sum)[0]) != 64 || !strings.HasSuffix(sum, "  a.txt\n") {
+		t.Errorf("sha256sum format: %q", sum)
+	}
+	// /dev/null 重定向必须在所有平台成功（Windows 上是 NUL）
+	if res := run(`sha256sum a.txt >/dev/null; echo rc=$?`); res.Stdout != "rc=0\n" {
+		t.Errorf("devnull redirect: %q", res.Stdout)
+	}
+	// basename/dirname 用 POSIX 规则（不受宿主机分隔符影响）
+	if got := run(`dirname /a/b/c.txt`).Stdout; got != "/a/b\n" {
+		t.Errorf("dirname: %q", got)
+	}
+	if got := run(`basename /a/b/c.txt`).Stdout; got != "c.txt\n" {
+		t.Errorf("basename: %q", got)
+	}
+}
+
+// [v0.3.9 tilde-redirect] 真机上 agent 写 `printf x > ~/f` 时被 fence 拒为
+// "path escapes root fence /"，因为 `~` 没展开。这条错误会把整条命令判失败。
+func TestTildeRedirectAndNewBuiltins(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	r := NewRunner(Options{Root: "/"})
+	run := func(cmd string) Result { return r.Run(context.Background(), cmd) }
+
+	if res := run(`printf "hi\n" > ~/log.txt`); res.ExitCode != 0 {
+		t.Fatalf("tilde redirect rc=%d %q %q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if res := run(`cat ~/log.txt`); res.Stdout != "hi\n" {
+		t.Fatalf("tilde read: %q", res.Stdout)
+	}
+	// tee / sleep / xargs / chmod 必须在所有平台可用（Windows 上原本不存在）
+	if res := run(`echo abc | tee ~/t.txt`); res.Stdout != "abc\n" || res.ExitCode != 0 {
+		t.Fatalf("tee: %q rc=%d", res.Stdout, res.ExitCode)
+	}
+	if res := run(`cat ~/t.txt`); res.Stdout != "abc\n" {
+		t.Fatalf("tee file: %q", res.Stdout)
+	}
+	if res := run(`sleep 0.01; echo slept`); res.Stdout != "slept\n" {
+		t.Fatalf("sleep: %q", res.Stdout)
+	}
+	if res := run(`printf "a.txt\nb.txt\n" | xargs echo GOT`); res.Stdout != "GOT a.txt b.txt\n" {
+		t.Fatalf("xargs: %q", res.Stdout)
+	}
+	if res := run(`chmod +x ~/t.txt; echo rc=$?`); res.Stdout != "rc=0\n" {
+		t.Fatalf("chmod: %q", res.Stdout)
 	}
 }

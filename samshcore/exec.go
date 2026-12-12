@@ -49,7 +49,7 @@ type Runner struct {
 type varCtxKey struct{}
 
 func withVarCtx(ctx context.Context, r *Runner) (context.Context, *varCtx) {
-	vc := &varCtx{cwd: r.Cwd()}
+	vc := &varCtx{cwd: r.Cwd(), runner: r}
 	return context.WithValue(ctx, varCtxKey{}, vc), vc
 }
 
@@ -64,6 +64,58 @@ func (r *Runner) Cwd() string {
 		return r.Root
 	}
 	return r.CwdPath
+}
+
+// LogicalGetwd returns the working directory the user thinks they are in.
+//
+// os.Getwd goes through getcwd(), which on macOS resolves every symlink: in a
+// temp dir under /var/folders it reports /private/var/folders. bash keeps the
+// logical path, so `pwd` printed different text than the shell the agent was
+// told about (and any `pwd`-based string compare failed on macOS only).
+func LogicalGetwd() string {
+	wd, err := os.Getwd()
+	if err != nil {
+		wd = "."
+	}
+	if pwd := os.Getenv("PWD"); pwd != "" && filepath.IsAbs(pwd) {
+		if sameDir(pwd, wd) {
+			return pwd
+		}
+	}
+	// macOS: getcwd() 会把 /var、/tmp 这类符号链接展开成 /private/var。
+	// 逻辑路径存在且同一个目录时，退回逻辑写法（和 bash 的 pwd 一致）——
+	// 否则同一个目录在两处显示不同字符串，agent 的路径比较全部失效。
+	if strings.HasPrefix(wd, "/private/") {
+		if logical := strings.TrimPrefix(wd, "/private"); logical != "" && sameDir(logical, wd) {
+			return logical
+		}
+	}
+	return wd
+}
+
+func sameDir(a, b string) bool {
+	fa, err1 := os.Stat(a)
+	fb, err2 := os.Stat(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return os.SameFile(fa, fb)
+}
+
+// resolve turns a user path into a concrete filesystem path without enforcing
+// the fence. Read-only predicates (`test -f`, `find`) must be able to look at
+// a path even when a fenced host would refuse to write it.
+func (r *Runner) resolve(p string) string {
+	if p == "" {
+		return r.Cwd()
+	}
+	if n, ok := normalizeMSYSPath(p); ok {
+		p = n
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(r.Cwd(), p)
+	}
+	return filepath.Clean(p)
 }
 
 // RunWithTimeout executes a command with an explicit timeout instead of the
@@ -119,6 +171,15 @@ func (r *Runner) runLine(ctx context.Context, line string, timeout time.Duration
 	if ForcedShellOnly(r.Shell) {
 		return r.runRealShellWithTimeout(ctx, line, timeout)
 	}
+	// [v0.3.9] for/while/if/case 先由内置解释器执行（POSIX 平台上原来是交
+	// /bin/sh，Windows 上交给 cmd.exe 只能拿到版权横幅 + 提示符）。
+	if startsControlStatement(line) {
+		if res, ok := r.runControl(ctx, line); ok {
+			return res
+		}
+		return Result{ExitCode: 2, Stderr: "samsh: 无法解释的复合语句（仅支持 for/while/if/case 的单行形式）\n",
+			Err: "unsupported control statement"}
+	}
 	if needsRealShell(line) {
 		return r.runRealShellWithTimeout(ctx, line, timeout)
 	}
@@ -170,7 +231,10 @@ func (r *Runner) runLine(ctx context.Context, line string, timeout time.Duration
 func needsRealShell(line string) bool {
 	// `&&`, `||` and `;` are handled natively by runList; what still needs a
 	// real shell is command substitution and multi-line scripts.
-	if strings.Contains(line, "$(") || strings.Contains(line, "`") {
+	// [v0.3.9] `$( … )` / `$(( … ))` 现在由内置展开（见 expandSubstitutions）。
+	// 只剩反引号形式需要真 shell —— 以前 $( ) 也交出去，Windows 上就变成
+	// cmd 的版权横幅，agent 拿到的是噪声。
+	if strings.Contains(line, "`") {
 		return true
 	}
 	// A newline inside quotes is file content (`write a.txt "one\ntwo"` with a
@@ -270,7 +334,7 @@ func (r *Runner) doCD(target string) Result {
 		target = filepath.Join(r.Cwd(), target)
 	}
 	target = filepath.Clean(target)
-	if !r.Unrestricted && target != r.Root && !strings.HasPrefix(target, r.Root+string(os.PathSeparator)) {
+	if !r.Unrestricted && !withinRoot(target, r.Root) {
 		return Result{ExitCode: 1, Stderr: "cd: path escapes root fence: " + target,
 			Err: "path escapes root fence"}
 	}
@@ -491,8 +555,29 @@ func parseRedirects(toks []string) ([]string, *redirect, error) {
 	return words, red, nil
 }
 
+// unquoteRedirectPath removes any quoting artifacts the tokenizer kept on a
+// redirection target (`> "a b.txt"`, and the internal \x01 quoted marker).
+func unquoteRedirectPath(p string) string {
+	p = strings.ReplaceAll(p, "\x01", "")
+	if len(p) >= 2 {
+		if (p[0] == '"' && p[len(p)-1] == '"') || (p[0] == '\'' && p[len(p)-1] == '\'') {
+			p = p[1 : len(p)-1]
+		}
+	}
+	return p
+}
+
 func (r *Runner) writeRedirect(red *redirect, data []byte) error {
-	path, err := r.fence(red.path)
+	// Null sink: 丢弃即可，不要真去打开设备（Windows 上 NUL + O_CREATE
+	// 会因为共享模式失败，`cmd >/dev/null` 就变成 rc=1）。
+	if red.path == "/dev/null" || strings.EqualFold(red.path, "nul") {
+		return nil
+	}
+	// [v0.3.9 tilde-redirect] 重定向目标不做引号/波浪号展开时，`> ~/x`
+	// 会被当成字面量 "~" 目录，fence 直接报 "path escapes root fence /"。
+	// 真机上 agent 大量使用 `cmd > ~/log.txt`，这条一错就整条命令失败。
+	target := expandTilde(unquoteRedirectPath(red.path))
+	path, err := r.fence(target)
 	if err != nil {
 		return err
 	}
@@ -747,6 +832,12 @@ func (r *Runner) fence(p string) (string, error) {
 	if p == "" {
 		p = "."
 	}
+	// [v0.3.9] `/c/govm` 是 MSYS 写法。以前只有 `cd` 会归一化，其它内置
+	// （cat/ls/grep >）在 Windows 上把它当相对路径拼到 cwd 后面，报
+	// "no such file"，agent 只能猜"这个路径时好时坏"。所有路径入口统一归一化。
+	if n, ok := normalizeMSYSPath(p); ok {
+		p = n
+	}
 	if !filepath.IsAbs(p) {
 		base := r.Cwd()
 		root := filepath.Clean(r.Root)
@@ -760,8 +851,14 @@ func (r *Runner) fence(p string) (string, error) {
 	// every agent shell idiom redirects noise there (`2>/dev/null`). It
 	// carries no data and creates nothing, so it is exempt from the fence —
 	// rejecting it broke standard commands on every fenced host.
-	if p == "/dev/null" && runtime.GOOS != "windows" {
-		return p, nil
+	if p == "/dev/null" || p == "NUL" || p == "nul" {
+		// Windows 上没有 /dev/null，等价物是 NUL 设备。以前这里对 Windows
+		// 直接放行给 fence，于是 `cmd 2>/dev/null` 变成"路径越界"，整条命令
+		// rc=1 —— Windows 上的 agent 只要写一次 2>/dev/null 就卡住。
+		if runtime.GOOS == "windows" {
+			return "NUL", nil
+		}
+		return "/dev/null", nil
 	}
 	if r.Unrestricted {
 		return p, nil

@@ -24,53 +24,67 @@ var builtins map[string]builtinFunc
 
 func init() {
 	builtins = map[string]builtinFunc{
-		"echo":     biEcho,
-		"export":   biExport,
-		"unset":    biUnset,
-		"pwd":      biPwd,
-		"true":     biTrue,
-		"false":    biFalse,
-		"basename": biBasename,
-		"dirname":  biDirname,
-		"hostname": biHostname,
-		"whoami":   biWhoami,
-		"printenv": biPrintenv,
-		"date":     biDate,
-		"time":     biTime,
-		"cat":      biCat,
-		"ls":       biLs,
-		"head":     biHead,
-		"tail":     biTail,
-		"wc":       biWc,
-		"grep":     biGrep,
-		"rg":       biGrep,
-		"fd":       biFd,
-		"find":     biFd,
-		"slice":    biSlice,
-		"outline":  biOutline,
-		"count":    biCount,
-		"sum":      biSum,
-		"env":      biEnv,
-		"which":    biWhich,
-		"mkdir":    biMkdir,
-		"rm":       biRm,
-		"cp":       biCp,
-		"mv":       biMv,
-		"touch":    biTouch,
-		"stat":     biStat,
-		"realpath": biRealpath,
-		"seq":      biSeq,
-		"rev":      biRev,
-		"uniq":     biUniq,
-		"tr":       biTr,
-		"cut":      biCut,
-		"sort":     biSortWords,
-		"nl":       biNl,
-		"tac":      biTac,
-		"repeat":   biRepeat,
-		"len":      biLen,
-		"jsonkeys": biJSONKeys,
-		"write":    biWrite,
+		"echo":      biEcho,
+		"export":    biExport,
+		"unset":     biUnset,
+		"pwd":       biPwd,
+		"true":      biTrue,
+		"false":     biFalse,
+		"basename":  biBasename,
+		"dirname":   biDirname,
+		"hostname":  biHostname,
+		"whoami":    biWhoami,
+		"printenv":  biPrintenv,
+		"date":      biDate,
+		"time":      biTime,
+		"cat":       biCat,
+		"ls":        biLs,
+		"head":      biHead,
+		"tail":      biTail,
+		"wc":        biWc,
+		"grep":      biGrep,
+		"rg":        biGrep,
+		"fd":        biFd,
+		"find":      biFindDispatch,
+		"test":      biTest,
+		"[":         biTest,
+		"sha256sum": biSha256Sum,
+		"md5sum":    biMd5Sum,
+		"shasum":    biShasum,
+		"sed":       biSed,
+		"printf":    biPrintf,
+		"diff":      biDiff,
+		"awk":       biAwk,
+		"ps":        biPs,
+		"chmod":     biChmod,
+		"tee":       biTee,
+		"sleep":     biSleep,
+		"xargs":     biXargs,
+		"slice":     biSlice,
+		"outline":   biOutline,
+		"count":     biCount,
+		"sum":       biSum,
+		"env":       biEnv,
+		"which":     biWhich,
+		"mkdir":     biMkdir,
+		"rm":        biRm,
+		"cp":        biCp,
+		"mv":        biMv,
+		"touch":     biTouch,
+		"stat":      biStat,
+		"realpath":  biRealpath,
+		"seq":       biSeq,
+		"rev":       biRev,
+		"uniq":      biUniq,
+		"tr":        biTr,
+		"cut":       biCut,
+		"sort":      biSortWords,
+		"nl":        biNl,
+		"tac":       biTac,
+		"repeat":    biRepeat,
+		"len":       biLen,
+		"jsonkeys":  biJSONKeys,
+		"write":     biWrite,
 	}
 }
 
@@ -194,7 +208,10 @@ func biBasename(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, ou
 	if len(args) == 0 {
 		return Result{ExitCode: 1, Err: "basename: missing operand"}
 	}
-	out.WriteString(filepath.Base(args[0]))
+	// [v0.3.9] POSIX 语义：只看 `/`，不随宿主平台变。之前 Windows 上
+	// `basename /a/b/c.txt` 走 filepath.Base，把 `/` 全当普通字符保留；
+	// `dirname` 又会把 `/a/b` 变成 `\a\b`，同一个脚本两平台输出不同。
+	out.WriteString(posixBase(args[0]))
 	out.WriteByte('\n')
 	return Result{}
 }
@@ -203,7 +220,7 @@ func biDirname(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, out
 	if len(args) == 0 {
 		return Result{ExitCode: 1, Err: "dirname: missing operand"}
 	}
-	out.WriteString(filepath.Dir(args[0]))
+	out.WriteString(posixDir(args[0]))
 	out.WriteByte('\n')
 	return Result{}
 }
@@ -591,20 +608,36 @@ func builtinHandles(name string, args []string) bool {
 		}
 		return true
 	case "find":
-		// [v0.3.6 find-gnu] 内置 find 其实是 fd 式的 `find PATTERN [ROOT]`，
-		// 而 GNU 的 `find PATH -name '*.go'` 会被它当成 pattern=PATH、
-		// root=*.go，静默返回空且 exit=1（0~2ms，没有任何提示）——PC Guy 上
-		// 的 agent 因此认定 "find 没有实现/文件系统是假的"。看到 GNU 谓词
-		// 就交给系统 find；真机上没有 find 时退回内置实现并显式报错。
+		// [v0.3.9] GNU 谓词子集改由内置实现（三平台一致）。Windows 上原来的
+		// 委派会命中 C:\Windows\System32\find.exe（在文件里搜字符串），
+		// 输出完全无关。超出子集的谓词（-exec/-size/…）仍然交系统 find。
+		return findSupported(args)
+	case "test", "[":
+		return true
+	case "awk":
+		return awkSupported(args)
+	case "diff", "printf", "tee":
+		return true
+	case "chmod":
+		// [v0.3.9] Windows 没有权限位却天天有人 `chmod +x`：内置为无操作，
+		// 避免 agent 因为 127 判定"脚本没权限执行"而反复重试。
+		return isWindows()
+	case "sleep":
+		// 只看秒数/后缀，不支持的写法交系统 sleep
 		for _, a := range args {
-			switch a {
-			case "-name", "-iname", "-path", "-type", "-maxdepth", "-mindepth",
-				"-mtime", "-mmin", "-size", "-newer", "-perm", "-exec", "-print",
-				"-print0", "-delete", "-user", "-group", "-not", "!", "-o", "-a":
+			if len(a) > 0 && (a[0] < '0' || a[0] > '9') {
 				return false
 			}
 		}
 		return true
+	case "xargs":
+		return true
+	case "ps":
+		return isWindows() // POSIX 主机交给系统 ps
+	case "sed":
+		// [v0.3.9] 常用子集内置：macOS 的 BSD sed 不认 GNU 的 `-i 's/a/b/' f`，
+		// Windows 没有 sed。超出子集的脚本仍交系统 sed。
+		return sedSupported(args)
 	case "head", "tail":
 		n, _ := headTailArgs(args)
 		return n >= 0
@@ -1755,4 +1788,38 @@ func biUnset(ctx context.Context, _ *Runner, args []string, _ *bytes.Buffer, _ *
 		_ = os.Unsetenv(a)
 	}
 	return Result{}
+}
+
+// posixBase / posixDir implement the POSIX string rules (only `/` separates),
+// so `dirname /a/b/c.txt` is "/a/b" on every platform.
+func posixBase(p string) string {
+	if p == "" {
+		return "."
+	}
+	trimmed := strings.TrimRight(p, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	if i := strings.LastIndexByte(trimmed, '/'); i >= 0 {
+		return trimmed[i+1:]
+	}
+	return trimmed
+}
+
+func posixDir(p string) string {
+	if p == "" {
+		return "."
+	}
+	trimmed := strings.TrimRight(p, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	i := strings.LastIndexByte(trimmed, '/')
+	if i < 0 {
+		return "."
+	}
+	if i == 0 {
+		return "/"
+	}
+	return trimmed[:i]
 }

@@ -14,7 +14,6 @@ package samshcore
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"time"
 )
@@ -45,7 +44,7 @@ type Options struct {
 func NewRunner(o Options) *Runner {
 	root := o.Root
 	if root == "" {
-		root, _ = os.Getwd()
+		root = LogicalGetwd()
 	}
 	if abs, err := filepath.Abs(root); err == nil {
 		root = abs
@@ -67,7 +66,7 @@ func NewRunner(o Options) *Runner {
 
 // BuildVersion is stamped by the release build. It is exported so embedding
 // applications can report which engine they carry.
-var BuildVersion = "0.3.8"
+var BuildVersion = "0.3.9"
 
 // Version returns the engine version.
 func Version() string { return BuildVersion }
