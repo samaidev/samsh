@@ -96,6 +96,19 @@ func tokenize(s string) ([]string, error) {
 				toks = toks[:n-1]
 				op = fd + op
 			}
+			// [FIX fd-dup] `2>&1` / `>&1` / `>&2`: the target is an FD COPY,
+			// not a file. The old tokenizer stopped after the `>` and let
+			// `&1` fall through as the NEXT token — parseRedirects then took
+			// it as the redirect PATH: fenced hosts hard-failed every
+			// `2>&1` with "path escapes root fence \"/\": …&1", and
+			// unrestricted hosts silently wrote a junk file named `&1` and
+			// lost stderr entirely. Consume `&1` / `&2` into the op token
+			// itself so parseRedirects can recognise the duplication.
+			if i+2 < len(s) && s[i+1] == '&' && (s[i+2] == '1' || s[i+2] == '2') &&
+				(op == ">" || op == ">>" || op == "1>" || op == "1>>" || op == "2>" || op == "2>>") {
+				op += "&" + string(s[i+2])
+				i += 2
+			}
 			toks = append(toks, op)
 		default:
 			inTok = true

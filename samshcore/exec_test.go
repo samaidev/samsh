@@ -376,3 +376,75 @@ func TestCommandLists(t *testing.T) {
 		t.Fatalf("; did not continue: %+v", res)
 	}
 }
+
+// [FIX fd-dup] `2>&1` & friends: the tokenizer must keep the FD copy in ONE
+// token so parseRedirects sees a duplication, not a filename "&1".
+func TestTokenizeFDDup(t *testing.T) {
+	cases := []struct {
+		in   string
+		want []string
+	}{
+		{`ls x 2>&1`, []string{"ls", "x", "2>&1"}},
+		{`ls x >&1`, []string{"ls", "x", ">&1"}},
+		{`cmd a 1>&2`, []string{"cmd", "a", "1>&2"}},
+		// A file literally named "&1" (rare, but legal when quoted) still wins:
+		{`echo hi > '&1'`, []string{"echo", "hi", ">", "&1"}},
+	}
+	for _, c := range cases {
+		got, err := tokenize(c.in)
+		if err != nil {
+			t.Fatalf("tokenize(%q) error: %v", c.in, err)
+		}
+		if len(got) != len(c.want) {
+			t.Fatalf("tokenize(%q) = %v, want %v", c.in, got, c.want)
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Fatalf("tokenize(%q) = %v, want %v", c.in, got, c.want)
+			}
+		}
+	}
+}
+
+// The regression that started it: a fenced runner used to hard-fail every
+// `2>&1` with "path escapes root fence …&1". Now stderr merges into stdout,
+// no file named `&1` is created, and the fence is untouched.
+func TestFDDupStderrMergedIntoStdout(t *testing.T) {
+	r := testRunner(t) // fenced — the old code 400'd here
+	out, code, stderr, err := r.execExternalWithTimeout(
+		context.Background(), "sh", []string{"-c", "echo out-line; echo err-line >&2"},
+		nil, 10*time.Second, true)
+	if err != nil {
+		t.Fatalf("exec error: %v", err)
+	}
+	if code != 0 {
+		t.Fatalf("exit code = %d, stderr=%q", code, stderr)
+	}
+	if !strings.Contains(string(out), "out-line") || !strings.Contains(string(out), "err-line") {
+		t.Fatalf("merged stdout missing streams: %q", string(out))
+	}
+	if strings.Contains(string(out), "escapes root fence") {
+		t.Fatalf("fd-dup leaked into the fence path: %q", out)
+	}
+}
+
+// End-to-end through the segment pipeline: `cat missing 2>&1` must surface the
+// error text IN stdout (that is what the caller asked for) and never create a
+// junk file named `&1` in an unrestricted runner.
+func TestFDDupEndToEndNoJunkFile(t *testing.T) {
+	r := testRunner(t)
+	r.Unrestricted = true // the zagent embedding — the old code wrote a junk `&1` file here
+	res := r.Run(context.Background(), "cat definitely-missing-file-xyz 2>&1")
+	if res.ExitCode == 0 {
+		t.Fatalf("missing cat should fail, got %+v", res)
+	}
+	if !strings.Contains(res.Stdout, "definitely-missing-file-xyz") {
+		t.Fatalf("stderr not merged into stdout: out=%q err=%q", res.Stdout, res.Stderr)
+	}
+	if strings.Contains(res.Stderr, "escapes root fence") || strings.Contains(res.Stdout, "escapes root fence") {
+		t.Fatalf("fence error surfaced for an fd-dup: %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(r.Root, "&1")); err == nil {
+		t.Fatalf("junk file `&1` was created — stderr went to a file, not the stream")
+	}
+}

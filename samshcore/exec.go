@@ -261,7 +261,7 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 		res = fn(ctx, r, words[1:], stdin, &buf)
 		res.Builtin = name
 	} else {
-		out, code, stderr, err := r.execExternalWithTimeout(ctx, name, words[1:], stdin, timeout)
+		out, code, stderr, err := r.execExternalWithTimeout(ctx, name, words[1:], stdin, timeout, redir != nil && redir.dup)
 		res = Result{ExitCode: code, Stderr: stderr}
 		if err != nil {
 			res.Err = err.Error()
@@ -282,6 +282,20 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 		}
 	}
 
+	// [FIX fd-dup] An FD copy (`2>&1` …) merges the redirected stream into the
+	// pipeline stdout instead of opening a file. For builtins the merge is an
+	// append (we only see the streams after the fact); externals already
+	// merged at the pipe level, so Stderr is empty there.
+	if redir != nil && redir.dup {
+		if res.Stderr != "" {
+			if buf.Len() > 0 && !bytes.HasSuffix(buf.Bytes(), []byte("\n")) {
+				buf.WriteByte('\n')
+			}
+			buf.WriteString(res.Stderr)
+		}
+		res.Stderr = ""
+		return &buf, res
+	}
 	if redir != nil {
 		if werr := r.writeRedirect(redir, buf.Bytes()); werr != nil {
 			res.ExitCode = 1
@@ -296,6 +310,10 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 type redirect struct {
 	path   string
 	append bool
+	// dup reports an FD-copy redirect (`2>&1` / `>&1` / `>&2` …) instead of a
+	// file redirect: the stream is MERGED into the pipeline's stdout rather
+	// than written to a file. See the [FIX fd-dup] note in tokenize.
+	dup bool
 }
 
 func parseRedirects(toks []string) ([]string, *redirect, error) {
@@ -310,8 +328,20 @@ func parseRedirects(toks []string) ([]string, *redirect, error) {
 			}
 			red = &redirect{path: toks[i+1], append: strings.HasSuffix(t, ">>")}
 			i++
+		// [FIX fd-dup] FD copies (any `<fd><redirect>&<fd>` shape the tokenizer
+		// emits: `2>&1`, `>&1`, `>>&1`, `1>&2`, `2>&2`, …). `…>&1` merges the
+		// redirected stream into the pipeline stdout (the 99% agent case: keep
+		// stderr visible without touching the fence or creating files).
+		// `…>&2` copies a stream INTO stderr — our model keeps stdout as the
+		// primary pipeline buffer, so a stdout→stderr dup is a no-op there
+		// (the streams stay separate), and stderr→stderr is trivially one.
+		// Either way: no file open, no fence.
 		default:
-			words = append(words, t)
+			if strings.HasSuffix(t, ">&1") || strings.HasSuffix(t, ">&2") {
+				red = &redirect{dup: true}
+			} else {
+				words = append(words, t)
+			}
 		}
 	}
 	return words, red, nil
@@ -350,10 +380,10 @@ const pipeGrace = 150 * time.Millisecond
 // grandchild that inherited stdout and stays alive can therefore never hold us
 // hostage until a 25-60 s agent timeout.
 func (r *Runner) execExternal(ctx context.Context, name string, args []string, stdin *bytes.Buffer) ([]byte, int, string, error) {
-	return r.execExternalWithTimeout(ctx, name, args, stdin, r.Timeout)
+	return r.execExternalWithTimeout(ctx, name, args, stdin, r.Timeout, false)
 }
 
-func (r *Runner) execExternalWithTimeout(ctx context.Context, name string, args []string, stdin *bytes.Buffer, timeout time.Duration) ([]byte, int, string, error) {
+func (r *Runner) execExternalWithTimeout(ctx context.Context, name string, args []string, stdin *bytes.Buffer, timeout time.Duration, mergeStderr bool) ([]byte, int, string, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -374,11 +404,19 @@ func (r *Runner) execExternalWithTimeout(ctx context.Context, name string, args 
 	if err != nil {
 		return nil, 127, "", err
 	}
-	errR, errW, err := os.Pipe()
-	if err != nil {
-		outR.Close()
-		outW.Close()
-		return nil, 127, "", err
+	// [FIX fd-dup] `2>&1` at the segment level: hand the child the SAME pipe
+	// for stdout and stderr so the merge is a true byte interleave, and skip
+	// the second pipe entirely (one drain goroutine, no errBuf).
+	var errR, errW *os.File
+	if mergeStderr {
+		cmd.Stderr = outW
+	} else {
+		errR, errW, err = os.Pipe()
+		if err != nil {
+			outR.Close()
+			outW.Close()
+			return nil, 127, "", err
+		}
 	}
 
 	var inR *os.File
@@ -387,15 +425,21 @@ func (r *Runner) execExternalWithTimeout(ctx context.Context, name string, args 
 		if err != nil {
 			outR.Close()
 			outW.Close()
-			errR.Close()
-			errW.Close()
+			if errR != nil {
+				errR.Close()
+			}
+			if errW != nil {
+				errW.Close()
+			}
 			return nil, 127, "", err
 		}
 		cmd.Stdin = inR
 	}
 
 	cmd.Stdout = outW
-	cmd.Stderr = errW
+	if !mergeStderr {
+		cmd.Stderr = errW
+	}
 
 	if err := cmd.Start(); err != nil {
 		for _, f := range []*os.File{outR, outW, errR, errW, inR} {
@@ -407,16 +451,21 @@ func (r *Runner) execExternalWithTimeout(ctx context.Context, name string, args 
 	}
 	// Parent must drop the write ends or the drains never see EOF.
 	outW.Close()
-	errW.Close()
+	if errW != nil {
+		errW.Close()
+	}
 	if inR != nil {
 		inR.Close()
 	}
 
 	var outBuf, errBuf lockedBuffer
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(1)
 	go func() { defer wg.Done(); drain(outR, &outBuf) }()
-	go func() { defer wg.Done(); drain(errR, &errBuf) }()
+	if errR != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); drain(errR, &errBuf) }()
+	}
 
 	waitErr := cmd.Wait()
 
@@ -427,7 +476,9 @@ func (r *Runner) execExternalWithTimeout(ctx context.Context, name string, args 
 	case <-time.After(pipeGrace):
 		// Leaked pipe: stop waiting, close our ends, report what we have.
 		outR.Close()
-		errR.Close()
+		if errR != nil {
+			errR.Close()
+		}
 	}
 
 	out := outBuf.snapshot()
@@ -480,7 +531,8 @@ func pipeFromBytes(b []byte) (*os.File, error) {
 
 func (r *Runner) runRealShellWithTimeout(ctx context.Context, line string, timeout time.Duration) Result {
 	shell, args := r.shellInvocation(line)
-	out, code, stderr, err := r.execExternalWithTimeout(ctx, shell, args, nil, timeout)
+	// Real shells resolve `2>&1` themselves — no fd-dup merge needed here.
+	out, code, stderr, err := r.execExternalWithTimeout(ctx, shell, args, nil, timeout, false)
 	res := Result{Stdout: string(out), ExitCode: code, Stderr: stderr}
 	if err != nil {
 		res.Err = err.Error()
