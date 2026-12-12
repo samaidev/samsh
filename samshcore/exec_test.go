@@ -309,6 +309,66 @@ func TestUnrestrictedAllowsAbsoluteOutsideRoot(t *testing.T) {
 	}
 }
 
+// TestUnrestrictedCDThenRelativePath is the regression test for the bug where
+// `cd /outside/root && ls relative/file` resolved the relative path against
+// Root instead of Cwd(): fence() ran the withinRoot check even in Unrestricted
+// mode, so Cwd() was silently replaced by Root before the path was joined.
+func TestUnrestrictedCDThenRelativePath(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	// Create a file outside Root that we can reference by relative path after cd.
+	target := filepath.Join(outside, "data.txt")
+	if err := os.WriteFile(target, []byte("found\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRunner(Options{Root: root, Unrestricted: true})
+
+	// cd to the outside directory, then reference the file by relative name.
+	if res := r.Run(context.Background(), "cd "+outside); res.ExitCode != 0 {
+		t.Fatalf("cd failed: %+v", res)
+	}
+	if r.Cwd() != outside {
+		t.Fatalf("Cwd after cd = %q, want %q", r.Cwd(), outside)
+	}
+
+	// ls must find the file by relative name.
+	res := r.Run(context.Background(), "ls data.txt")
+	if res.ExitCode != 0 {
+		t.Fatalf("ls data.txt after cd failed: %+v (cwd=%q root=%q)", res, r.Cwd(), r.Root)
+	}
+	if !strings.Contains(res.Stdout, "data.txt") {
+		t.Errorf("ls output = %q, want to contain data.txt", res.Stdout)
+	}
+
+	// cat must read the right file.
+	res = r.Run(context.Background(), "cat data.txt")
+	if res.ExitCode != 0 {
+		t.Fatalf("cat data.txt after cd failed: %+v", res)
+	}
+	if strings.TrimSpace(res.Stdout) != "found" {
+		t.Errorf("cat output = %q, want 'found'", res.Stdout)
+	}
+
+	// grep must search the right file.
+	res = r.Run(context.Background(), "grep -c found data.txt")
+	if res.ExitCode != 0 {
+		t.Fatalf("grep data.txt after cd failed: %+v", res)
+	}
+	if strings.TrimSpace(res.Stdout) != "1" {
+		t.Errorf("grep -c output = %q, want 1", res.Stdout)
+	}
+
+	// The compound form `cd X && ls Y` must also work.
+	r2 := NewRunner(Options{Root: root, Unrestricted: true})
+	res = r2.Run(context.Background(), "cd "+outside+" && ls data.txt")
+	if res.ExitCode != 0 {
+		t.Fatalf("compound cd && ls failed: %+v", res)
+	}
+	if !strings.Contains(res.Stdout, "data.txt") {
+		t.Errorf("compound ls output = %q", res.Stdout)
+	}
+}
+
 // The default stays fenced.
 func TestDefaultStaysFenced(t *testing.T) {
 	root := t.TempDir()
