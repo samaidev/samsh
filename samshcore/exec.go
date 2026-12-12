@@ -603,6 +603,13 @@ func (r *Runner) fence(p string) (string, error) {
 		p = filepath.Join(base, p)
 	}
 	p = filepath.Clean(p)
+	// [FIX 2026-12-12 devnull-fence] /dev/null is the canonical null sink and
+	// every agent shell idiom redirects noise there (`2>/dev/null`). It
+	// carries no data and creates nothing, so it is exempt from the fence —
+	// rejecting it broke standard commands on every fenced host.
+	if p == "/dev/null" && runtime.GOOS != "windows" {
+		return p, nil
+	}
 	if r.Unrestricted {
 		return p, nil
 	}
@@ -643,7 +650,13 @@ func withinRoot(path, root string) bool {
 	if a == b {
 		return true
 	}
-	return strings.HasPrefix(a, b+string(os.PathSeparator))
+	// [FIX 2026-12-12 root-sep] A root of "/" (or any path ending in a
+	// separator) made this test look for a doubled separator ("//..."), so
+	// EVERY absolute path was rejected as an escape — a fenced runner with
+	// Root "/" could not redirect to /dev/null or read any absolute path.
+	// Trim the trailing separator before re-adding it: "/" -> "/" still
+	// prefix-matches every path, and normal roots are unchanged.
+	return strings.HasPrefix(a, strings.TrimSuffix(b, string(os.PathSeparator))+string(os.PathSeparator))
 }
 
 // isCaseInsensitiveFS reports whether path comparison should ignore case.

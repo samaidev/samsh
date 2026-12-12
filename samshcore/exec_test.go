@@ -448,3 +448,51 @@ func TestFDDupEndToEndNoJunkFile(t *testing.T) {
 		t.Fatalf("junk file `&1` was created — stderr went to a file, not the stream")
 	}
 }
+
+
+func TestFenceDevNullAndRootSlash(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("devnull under non-root fence", func(t *testing.T) {
+		r := NewRunner(Options{Root: t.TempDir()})
+		res := r.Run(ctx, "echo hi 2>/dev/null")
+		if res.ExitCode != 0 || res.Err != "" {
+			t.Fatalf("exit=%d err=%q stderr=%q", res.ExitCode, res.Err, res.Stderr)
+		}
+		if strings.TrimSpace(res.Stdout) != "hi" {
+			t.Fatalf("stdout=%q", res.Stdout)
+		}
+	})
+
+	t.Run("devnull stdin under root slash", func(t *testing.T) {
+		r := NewRunner(Options{Root: "/"})
+		res := r.Run(ctx, "echo hi 2>/dev/null")
+		if res.ExitCode != 0 || res.Err != "" {
+			t.Fatalf("exit=%d err=%q stderr=%q", res.ExitCode, res.Err, res.Stderr)
+		}
+		if strings.TrimSpace(res.Stdout) != "hi" {
+			t.Fatalf("stdout=%q", res.Stdout)
+		}
+	})
+
+	t.Run("absolute path under root slash", func(t *testing.T) {
+		r := NewRunner(Options{Root: "/"})
+		res := r.Run(ctx, "echo x >/dev/null")
+		if res.ExitCode != 0 || res.Err != "" {
+			t.Fatalf("exit=%d err=%q stderr=%q", res.ExitCode, res.Err, res.Stderr)
+		}
+	})
+
+	t.Run("fence still rejects outside paths", func(t *testing.T) {
+		out := t.TempDir()
+		inner := filepath.Join(out, "fence")
+		if err := os.MkdirAll(inner, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r := NewRunner(Options{Root: inner})
+		res := r.Run(ctx, "echo hi > /etc/samsh_fence_probe")
+		if res.ExitCode == 0 || res.Err == "" {
+			t.Fatalf("expected fence rejection, got exit=%d err=%q", res.ExitCode, res.Err)
+		}
+	})
+}
