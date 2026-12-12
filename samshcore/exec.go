@@ -364,6 +364,10 @@ func (r *Runner) execExternalWithTimeout(ctx context.Context, name string, args 
 	}
 	args = rewriteMSYSArgs(args)
 	cmd := exec.CommandContext(cctx, name, args...)
+	// GUI hosts (PC Guy / ZAgent desktop shells) must never flash a console
+	// window for every command they run: CREATE_NO_WINDOW on Windows, no-op
+	// elsewhere. Output capture is unaffected (explicit pipes below).
+	hideConsole(cmd)
 	cmd.Dir = r.Cwd()
 
 	outR, outW, err := os.Pipe()
