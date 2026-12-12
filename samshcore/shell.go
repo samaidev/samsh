@@ -152,9 +152,30 @@ type varCtx struct {
 func expandWords(words []string, vc *varCtx) []string {
 	out := make([]string, len(words))
 	for i, w := range words {
-		out[i] = expandString(w, vc)
+		out[i] = expandTilde(expandString(w, vc))
 	}
 	return out
+}
+
+// expandTilde rewrites a leading `~` or `~/…` to $HOME. [v0.3.7] Before this,
+// `for d in ~/.samcommand; do [ -e "$d" ] …` silently tested a directory
+// literally named "~" — the agent saw no output and concluded "this shell has
+// no home directory / it is emulated" (the on-device "~ 不展开" report).
+// `~user` is left untouched (we have no passwd lookup worth trusting).
+func expandTilde(s string) string {
+	if s != "~" && !strings.HasPrefix(s, "~/") {
+		return s
+	}
+	home := os.Getenv("HOME")
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = h
+		}
+	}
+	if home == "" {
+		return s
+	}
+	return home + s[1:]
 }
 
 // expandString expands $NAME, ${NAME}, $? and $PWD inside one word.

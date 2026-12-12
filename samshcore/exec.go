@@ -172,7 +172,14 @@ func needsRealShell(line string) bool {
 	// A newline inside quotes is file content (`write a.txt "one\ntwo"` with a
 	// real break), not shell structure: forcing a shell there made the line
 	// run in /bin/sh, where the built-in did not exist.
-	return hasUnquotedNewline(line)
+	if hasUnquotedNewline(line) {
+		return true
+	}
+	// [v0.3.7] Compound statements: samsh has no parser for them, and the old
+	// behaviour was `for: not found` (exit 127) — an agent writing the single
+	// most common bash idiom (`for f in *.go; do …; done`) got "this shell is
+	// broken". Hand the whole line to the system shell instead.
+	return startsControlStatement(line)
 }
 
 // hasUnquotedNewline reports whether the line breaks outside any quotes.
@@ -845,3 +852,34 @@ func (r *Runner) WriteFile(name string, data []byte) error {
 
 // Resolve maps a possibly relative path to an absolute fenced path.
 func (r *Runner) Resolve(p string) (string, error) { return r.fence(p) }
+
+// startsControlStatement reports whether the line opens a shell compound
+// statement (for/while/until/if/case/select) that samsh cannot parse itself.
+// Leading assignments and `env`-style prefixes are skipped.
+func startsControlStatement(line string) bool {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	j := i
+	for j < len(line) {
+		c := line[j]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			j++
+			continue
+		}
+		break
+	}
+	switch line[i:j] {
+	case "for", "while", "until", "if", "case", "select":
+		// require a delimiter right after the keyword so `foreach`/`iffy`
+		// style command names still go through the fast path
+		if j < len(line) {
+			switch line[j] {
+			case ' ', '\t', '(', '[':
+				return true
+			}
+		}
+	}
+	return false
+}

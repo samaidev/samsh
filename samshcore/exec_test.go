@@ -624,3 +624,25 @@ func TestFindDelegatesGNU(t *testing.T) {
 	}
 	t.Fatal("GNU find must not be handled by the built-in")
 }
+
+// TestTildeExpansion — [v0.3.7] a leading ~ / ~/… must resolve to $HOME.
+// The on-device report: `for d in ~/.samcommand; do [ -e "$d" ] && echo $d; done`
+// printed nothing although the directory existed — "~ 不展开".
+func TestTildeExpansion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".samcommand"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRunner(Options{Root: home})
+	if got := strings.TrimSpace(r.Run(context.Background(), `echo ~`).Stdout); got != home {
+		t.Fatalf("echo ~ = %q want %q", got, home)
+	}
+	got := r.Run(context.Background(), `for d in ~/.samcommand; do [ -e "$d" ] && echo "YES:$d"; done`).Stdout
+	if !strings.Contains(got, "YES:"+home+"/.samcommand") {
+		t.Fatalf("tilde test -e failed: %q", got)
+	}
+	if got := r.Run(context.Background(), `echo ~root/x`).Stdout; !strings.Contains(got, "~root/x") {
+		t.Fatalf("~user must stay literal: %q", got)
+	}
+}
