@@ -25,6 +25,8 @@ var builtins map[string]builtinFunc
 func init() {
 	builtins = map[string]builtinFunc{
 		"echo":     biEcho,
+		"export":   biExport,
+		"unset":    biUnset,
 		"pwd":      biPwd,
 		"true":     biTrue,
 		"false":    biFalse,
@@ -378,6 +380,20 @@ func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *byt
 		}
 		rest = append(rest, a)
 	}
+	if len(rest) > 1 {
+		// [v0.3.8] `ls *.txt` reaches us with one arg per match; the builtin
+		// only ever looked at rest[0] and silently dropped the others (one
+		// line of output for four files).
+		code := 0
+		for _, t := range rest {
+			sub := &bytes.Buffer{}
+			if res := lsOne(r, t, long, all, byTime, reverse, sub); res.ExitCode != 0 {
+				code = res.ExitCode
+			}
+			out.Write(sub.Bytes())
+		}
+		return Result{ExitCode: code}
+	}
 	target := "."
 	if len(rest) > 0 {
 		target = rest[0]
@@ -388,9 +404,20 @@ func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *byt
 	}
 	info, err := os.Stat(abs)
 	if err != nil {
-		return Result{ExitCode: 1, Err: "ls: " + err.Error(), Stderr: "ls: " + target + ": no such file\n"}
+		// GNU wording: agents match on "No such file or directory".
+		msg := "ls: cannot access '" + target + "': No such file or directory\n"
+		return Result{ExitCode: 2, Err: "ls: " + err.Error(), Stderr: msg}
 	}
 	if !info.IsDir() {
+		if long {
+			// [v0.3.8] `ls -l file` used to print only the bare name, so
+			// `ls -l x | awk '{print $1}'` returned "x" instead of the mode.
+			ow, gr := fileOwnerGroup(info)
+			fmt.Fprintf(out, "%s %d %s %s %d %s %s\n",
+				info.Mode().String(), 1, ow, gr, info.Size(),
+				info.ModTime().Format("Jan _2 15:04"), target)
+			return Result{}
+		}
 		out.WriteString(target + "\n")
 		return Result{}
 	}
@@ -411,6 +438,16 @@ func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *byt
 		}
 		fi, _ := e.Info()
 		rows = append(rows, row{name: name, dir: e.IsDir(), fi: fi})
+	}
+	if all {
+		// [v0.3.8] `ls -a` must list . and .. (line counts of `ls -la | wc -l`
+		// were off by two, and `ls -a` users look for dotfiles *plus* these).
+		if fi, e := os.Stat(abs); e == nil {
+			rows = append(rows, row{name: ".", dir: true, fi: fi})
+			if pf, e2 := os.Stat(filepath.Join(abs, "..")); e2 == nil {
+				rows = append(rows, row{name: "..", dir: true, fi: pf})
+			}
+		}
 	}
 	if byTime {
 		// `ls -lt`: newest first (real ls semantics), `-ltr` reverses it.
@@ -435,12 +472,36 @@ func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *byt
 			rows[i], rows[j] = rows[j], rows[i]
 		}
 	}
+	pad := 0
+	if long && len(rows) > 1 {
+		for _, e := range rows {
+			if e.fi != nil {
+				if n := len(strconv.FormatInt(e.fi.Size(), 10)); n > pad {
+					pad = n
+				}
+			}
+		}
+		if pad < 8 {
+			pad = 8
+		}
+	}
+	if long {
+		// [v0.3.8] GNU prints "total <blocks>" first; its absence shifted every
+		// `ls -la | wc -l` / `sed -n 2p` style script by one line.
+		var blocks int64
+		for _, e := range rows {
+			if e.fi != nil {
+				blocks += (e.fi.Size() + 511) / 512
+			}
+		}
+		fmt.Fprintf(out, "total %d\n", blocks)
+	}
 	for _, e := range rows {
 		name := e.name
 		if !long {
-			if e.dir {
-				name += "/"
-			}
+			// [v0.3.8] GNU `ls -1` prints bare names; the builtin appended "/"
+			// to directories, which made `for f in $(ls)` produce "sub/" and
+			// every later path join wrong.
 			out.WriteString(name + "\n")
 			continue
 		}
@@ -459,7 +520,7 @@ func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *byt
 		} else if e.dir {
 			mode = "drwxr-xr-x"
 		}
-		fmt.Fprintf(out, "%s %2d %s %s %10d %s %s%s\n",
+		fmt.Fprintf(out, "%s %d %s %s %d %s %s%s\n",
 			mode, 1, owner, group, size, mod.Format("Jan _2 15:04"), name, "")
 	}
 	return Result{}
@@ -830,7 +891,27 @@ func biNl(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out 
 }
 
 func biWc(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
-	onlyLines, rest := hasFlag(args, "l")
+	// [v0.3.8] -w / -c / -m were unknown: the flag token itself became a file
+	// name, fromFilesOrStdin returned nil and wc exited 1 — `echo *.txt | wc -w`
+	// was a hard failure, not a wrong number.
+	var rest []string
+	onlyLines, onlyWords, onlyBytes := false, false, false
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			for _, c := range a[1:] {
+				switch c {
+				case 'l':
+					onlyLines = true
+				case 'w':
+					onlyWords = true
+				case 'c', 'm':
+					onlyBytes = true
+				}
+			}
+			continue
+		}
+		rest = append(rest, a)
+	}
 	data := fromFilesOrStdin(r, rest, stdin)
 	if data == nil {
 		return Result{ExitCode: 1, Err: "wc: no input"}
@@ -839,11 +920,49 @@ func biWc(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out 
 	if len(data) > 0 && data[len(data)-1] != '\n' {
 		lines++
 	}
-	if onlyLines {
-		fmt.Fprintf(out, "%d\n", lines)
+	label := ""
+	if len(rest) == 1 {
+		// [v0.3.8] GNU wc prints "N file"; dropping the name broke every
+		// `wc -l x | awk '{print $1}'`-style script and made multi-file calls
+		// indistinguishable.
+		label = " " + rest[0]
+	}
+	if onlyWords || onlyBytes || onlyLines {
+		var parts []string
+		if onlyLines {
+			parts = append(parts, strconv.Itoa(lines))
+		}
+		if onlyWords {
+			parts = append(parts, strconv.Itoa(len(bytes.Fields(data))))
+		}
+		if onlyBytes {
+			parts = append(parts, strconv.Itoa(len(data)))
+		}
+		fmt.Fprintf(out, "%s%s\n", strings.Join(parts, " "), label)
 		return Result{}
 	}
-	fmt.Fprintf(out, "%d %d %d\n", lines, len(bytes.Fields(data)), len(data))
+	if len(rest) > 1 {
+		// one line per file, then the total
+		totalL, totalW, totalB := 0, 0, 0
+		for _, p := range rest {
+			d := fromFilesOrStdin(r, []string{p}, nil)
+			if d == nil {
+				continue
+			}
+			l := bytes.Count(d, []byte("\n"))
+			if len(d) > 0 && d[len(d)-1] != '\n' {
+				l++
+			}
+			w := len(bytes.Fields(d))
+			fmt.Fprintf(out, "%d %d %d %s\n", l, w, len(d), p)
+			totalL += l
+			totalW += w
+			totalB += len(d)
+		}
+		fmt.Fprintf(out, "%d %d %d total\n", totalL, totalW, totalB)
+		return Result{}
+	}
+	fmt.Fprintf(out, "%d %d %d%s\n", lines, len(bytes.Fields(data)), len(data), label)
 	return Result{}
 }
 
@@ -853,8 +972,11 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 	ignoreCase := false
 	invert := false
 	countOnly := false
-	lineNums := true
+	lineNums := false // [v0.3.8] GNU grep only numbers lines with -n; the
+	// builtin used to number EVERY match ("2:beta 2"), so `grep beta a.txt`
+	// output could not be compared with the real grep.
 	fixed := false
+	onlyMatch := false
 	var globFilter string
 
 	for i := 0; i < len(args); i++ {
@@ -868,6 +990,8 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 			countOnly = true
 		case a == "-n":
 			lineNums = true
+		case a == "-o" || a == "--only-matching":
+			onlyMatch = true
 		case a == "-N" || a == "--no-line-number":
 			lineNums = false
 		case a == "-F":
@@ -971,6 +1095,12 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 			fileMatches++
 			matches++
 			if countOnly {
+				continue
+			}
+			if onlyMatch { // -o: print only the matched substrings
+				for _, m := range re.FindAllString(l, -1) {
+					out.WriteString(m + "\n")
+				}
 				continue
 			}
 			if len(targets) > 1 {
@@ -1282,8 +1412,11 @@ func biTr(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out 
 	if data == nil {
 		return Result{ExitCode: 1, Err: "tr: no input"}
 	}
-	from := []rune(args[0])
-	to := []rune(args[1])
+	// [v0.3.8] tr must decode C escapes: `tr " " "\n"` used to map space to a
+	// literal backslash-n, turning `echo a b | tr ' ' '\n'` into one line
+	// "a\\nb" — an agent piping that into a loop got one bogus item.
+	from := decodeEscapes(args[0])
+	to := decodeEscapes(args[1])
 	m := make(map[rune]rune, len(from))
 	for i, c := range from {
 		if i < len(to) {
@@ -1309,19 +1442,30 @@ func biCut(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out
 	fields := "1"
 	var paths []string
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "-d":
+		a := args[i]
+		switch {
+		case a == "-d" || a == "--delimiter":
 			if i+1 < len(args) {
 				delim = args[i+1]
 				i++
 			}
-		case "-f":
+		case strings.HasPrefix(a, "-d") && len(a) > 2:
+			// [v0.3.8] `cut -d" " -f2` arrives as the single token "-d " —
+			// the old parser only understood the separate form, so every
+			// attached `-dX` fell through to "paths" and cut exited 1.
+			delim = a[2:]
+			if delim == "--output-delimiter" {
+				//
+			}
+		case a == "-f" || a == "--fields":
 			if i+1 < len(args) {
 				fields = args[i+1]
 				i++
 			}
+		case strings.HasPrefix(a, "-f") && len(a) > 2:
+			fields = a[2:]
 		default:
-			paths = append(paths, args[i])
+			paths = append(paths, a)
 		}
 	}
 	want := map[int]bool{}
@@ -1469,4 +1613,146 @@ func lookPath(name string) (string, error) {
 
 func biCopyTo(dst *bytes.Buffer, src io.Reader) {
 	io.Copy(dst, src)
+}
+
+// decodeEscapes turns the C escapes tr/grep understand into real runes.
+func decodeEscapes(s string) []rune {
+	var out []rune
+	rs := []rune(s)
+	for i := 0; i < len(rs); i++ {
+		if rs[i] == '\\' && i+1 < len(rs) {
+			switch rs[i+1] {
+			case 'n':
+				out = append(out, '\n')
+				i++
+				continue
+			case 't':
+				out = append(out, '\t')
+				i++
+				continue
+			case 'r':
+				out = append(out, '\r')
+				i++
+				continue
+			case '\\':
+				out = append(out, '\\')
+				i++
+				continue
+			case '0':
+				out = append(out, 0)
+				i++
+				continue
+			}
+		}
+		out = append(out, rs[i])
+	}
+	return out
+}
+
+// lsOne renders one path the way `ls` would (used for multi-arg listings).
+func lsOne(r *Runner, target string, long, all, byTime, reverse bool, out *bytes.Buffer) Result {
+	abs, err := r.fence(target)
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		fmt.Fprintf(out, "ls: cannot access '%s': No such file or directory\n", target)
+		return Result{ExitCode: 2}
+	}
+	if !info.IsDir() {
+		if long {
+			ow, gr := fileOwnerGroup(info)
+			fmt.Fprintf(out, "%s %d %s %s %d %s %s\n",
+				info.Mode().String(), 1, ow, gr, info.Size(),
+				info.ModTime().Format("Jan _2 15:04"), target)
+			return Result{}
+		}
+		out.WriteString(target + "\n")
+		return Result{}
+	}
+	entries, err := os.ReadDir(abs)
+	if err != nil {
+		return Result{ExitCode: 1, Err: err.Error()}
+	}
+	var names []string
+	for _, e := range entries {
+		if !all && strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	if all {
+		names = append([]string{".", ".."}, names...)
+	}
+	sort.Strings(names)
+	if reverse {
+		for i, j := 0, len(names)-1; i < j; i, j = i+1, j-1 {
+			names[i], names[j] = names[j], names[i]
+		}
+	}
+	for _, n := range names {
+		p := filepath.Join(abs, n)
+		fi, e := os.Stat(p)
+		if e != nil {
+			continue
+		}
+		if long {
+			ow, gr := fileOwnerGroup(fi)
+			fmt.Fprintf(out, "%s %d %s %s %d %s %s\n",
+				fi.Mode().String(), 1, ow, gr, fi.Size(),
+				fi.ModTime().Format("Jan _2 15:04"), n)
+			continue
+		}
+		out.WriteString(n + "\n")
+	}
+	return Result{}
+}
+
+// biExport sets (and exports) a shell variable: `export NAME=value`.
+// [v0.3.8] `export` did not exist at all — `export SAM_TEST=1; echo $SAM_TEST`
+// printed an empty line, which breaks every "set an env var, then run a tool"
+// instruction an agent writes.
+func biExport(ctx context.Context, _ *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
+	vc := vcOf(ctx)
+	for _, a := range args {
+		if n, v, ok := isAssignment(a); ok {
+			if vc != nil {
+				if vc.vars == nil {
+					vc.vars = map[string]string{}
+				}
+				vc.vars[n] = v
+			}
+			_ = os.Setenv(n, v) // exported: child processes must see it
+			continue
+		}
+		if a == "" {
+			continue
+		}
+		if vc != nil && vc.vars != nil {
+			if v, ok := vc.vars[a]; ok {
+				_ = os.Setenv(a, v)
+				continue
+			}
+		}
+		if v, ok := os.LookupEnv(a); ok {
+			fmt.Fprintf(out, "export %s=\"%s\"\n", a, v)
+		}
+	}
+	return Result{}
+}
+
+// biUnset removes a variable from the session store and the environment.
+func biUnset(ctx context.Context, _ *Runner, args []string, _ *bytes.Buffer, _ *bytes.Buffer) Result {
+	vc := vcOf(ctx)
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if vc != nil && vc.vars != nil {
+			delete(vc.vars, a)
+		}
+		_ = os.Unsetenv(a)
+	}
+	return Result{}
 }

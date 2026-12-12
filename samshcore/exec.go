@@ -144,14 +144,18 @@ func (r *Runner) runLine(ctx context.Context, line string, timeout time.Duration
 	var last Result
 	for i, seg := range segments {
 		out, res := r.runSegmentWithTimeout(ctx, seg, prev, timeout)
-		last = res
-		if res.ExitCode != 0 && i < len(segments)-1 {
-			if out != nil {
-				last.Stdout = out.String()
-			}
-			return last
+		if i == len(segments)-1 {
+			// [v0.3.8 pipe-rc] A pipeline's status is the LAST stage's status
+			// (`ls nope 2>&1 | head -2` exits 0 in bash). Returning the first
+			// failing stage made guards like `cmd | head && next` misfire.
+			last = res
+		} else if last.ExitCode == 0 {
+			last.ExitCode = res.ExitCode
 		}
 		prev = out
+		if prev == nil {
+			prev = bytes.NewBuffer(nil)
+		}
 	}
 	// The final stage (or the only stage) owns stdout.
 	if prev != nil {
@@ -301,9 +305,34 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 	if vc != nil {
 		vc.cwd = r.Cwd() // builtin cd 只动 Runner，$PWD 要跟着走
 	}
-	words = expandWords(words, vc)
+	words, quoted := splitQuoted(words)
+	words = expandWordsQ(words, quoted, vc)
 	if redir != nil && redir.path != "" {
-		redir.path = expandString(redir.path, vc)
+		redir.path = expandString(strings.TrimPrefix(redir.path, quotedMark), vc)
+	}
+
+	// [v0.3.8 assign] `NAME=value` / `A=1 B=2 cmd` / `NAME=value` alone.
+	// Before this an assignment was dispatched as an external command named
+	// "x=5" (exit 127) or, worse, silently dropped the rest of the line.
+	if vc != nil {
+		for len(words) > 1 {
+			n, v, ok := isAssignment(words[0])
+			if !ok {
+				break
+			}
+			if vc.vars == nil {
+				vc.vars = map[string]string{}
+			}
+			vc.vars[n] = v
+			words = words[1:]
+		}
+		if n, v, ok := isAssignment(words[0]); ok {
+			if vc.vars == nil {
+				vc.vars = map[string]string{}
+			}
+			vc.vars[n] = v
+			return nil, Result{}
+		}
 	}
 
 	var buf bytes.Buffer

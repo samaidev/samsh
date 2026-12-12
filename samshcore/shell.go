@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -20,11 +23,20 @@ func tokenize(s string) ([]string, error) {
 	var toks []string
 	var cur strings.Builder
 	inTok := false
+	hadQuote := false
 	flush := func() {
 		if inTok {
-			toks = append(toks, cur.String())
+			tok := cur.String()
+			if hadQuote && !strings.HasPrefix(tok, quotedMark) {
+				// [v0.3.8 glob-quote] 记下"这个词来自引号"，路径展开阶段就不
+				// 许再把它当通配符（`find . -name "*.go"` 必须原样交给 find，
+				// 否则通配展开后 find 收到一串文件名，直接报错）。
+				tok = quotedMark + tok
+			}
+			toks = append(toks, tok)
 			cur.Reset()
 			inTok = false
+			hadQuote = false
 		}
 	}
 
@@ -35,6 +47,7 @@ func tokenize(s string) ([]string, error) {
 			flush()
 		case '\'':
 			inTok = true
+			hadQuote = true
 			j := strings.IndexByte(s[i+1:], '\'')
 			if j < 0 {
 				return nil, errors.New("syntax error: unterminated single quote")
@@ -45,6 +58,7 @@ func tokenize(s string) ([]string, error) {
 			i += j + 1
 		case '"':
 			inTok = true
+			hadQuote = true
 			i++
 			closed := false
 			for ; i < len(s); i++ {
@@ -78,6 +92,7 @@ func tokenize(s string) ([]string, error) {
 			}
 		case '\\':
 			inTok = true
+			hadQuote = true
 			if !backslashEscapes() {
 				// Windows: `\` is a path separator, not an escape. Treating it
 				// as one turned `cat C:\Users\x` into `cat C:Usersx` and made
@@ -141,6 +156,11 @@ const literalDollar = "\x00"
 type varCtx struct {
 	cwd  string
 	exit int
+	// vars holds shell variables assigned during this Runner's lifetime
+	// (`x=5`, `export FOO=bar`). [v0.3.8] Before this every assignment was
+	// silently a no-op that also swallowed the rest of the line: `x=5; echo $x`
+	// printed an empty line, so agents writing `DIR=/tmp; cd $DIR` broke.
+	vars map[string]string
 }
 
 // expandWords performs the shell's parameter expansion on already-tokenized
@@ -150,9 +170,35 @@ type varCtx struct {
 // / broken" (the on-device "变量不展开，像是个假 shell" report). Expansion is
 // what makes builtins (echo) and externals (`ls $DIR`) agree with a real shell.
 func expandWords(words []string, vc *varCtx) []string {
+	return expandWordsQ(words, nil, vc)
+}
+
+// splitQuoted removes the "this token was quoted" sentinel and reports it per
+// token, so glob expansion can skip exactly those words.
+func splitQuoted(words []string) ([]string, []bool) {
 	out := make([]string, len(words))
+	q := make([]bool, len(words))
 	for i, w := range words {
-		out[i] = expandTilde(expandString(w, vc))
+		if strings.HasPrefix(w, quotedMark) {
+			q[i] = true
+			w = strings.TrimPrefix(w, quotedMark)
+		}
+		out[i] = w
+	}
+	return out, q
+}
+
+// expandWordsQ is expandWords with per-word quote knowledge.
+func expandWordsQ(words []string, quoted []bool, vc *varCtx) []string {
+	out := make([]string, 0, len(words))
+	for i, w := range words {
+		isQ := i < len(quoted) && quoted[i]
+		w = expandTilde(expandString(w, vc))
+		if isQ {
+			out = append(out, w)
+			continue
+		}
+		out = append(out, expandGlob(w, vc)...)
 	}
 	return out
 }
@@ -220,6 +266,21 @@ func lookupVar(s string, i int, vc *varCtx) (string, int, bool) {
 			return "", i + 1, false
 		}
 		name := s[j+1 : j+1+k]
+		// ${#NAME}: string length.
+		if strings.HasPrefix(name, "#") {
+			v, _ := varValue(name[1:], vc)
+			return strconv.Itoa(len([]rune(v))), j + k + 2, true
+		}
+		// ${NAME##pat} / ${NAME#pat} / ${NAME%%pat} / ${NAME%pat}: strip
+		// prefix/suffix. Only the `*/`-style patterns agents actually write
+		// (basename/dirname idiom) are supported.
+		for _, op := range []string{"##", "%%", "#", "%"} {
+			if p := strings.Index(name, op); p > 0 && p+len(op) < len(name) {
+				base, pat := name[:p], name[p+len(op):]
+				v, _ := varValue(base, vc)
+				return stripPattern(v, pat, op), j + k + 2, true
+			}
+		}
 		// ${NAME:-default} / ${NAME-default}: empty/unset fallbacks.
 		if p := strings.Index(name, ":-"); p >= 0 {
 			base, def := name[:p], name[p+2:]
@@ -247,8 +308,10 @@ func lookupVar(s string, i int, vc *varCtx) (string, int, bool) {
 		return "", j + 1, true
 	}
 	if s[j] >= '0' && s[j] <= '9' {
-		// Positional parameters are not a thing here; keep the text as-is.
-		return "", i + 1, false
+		// No positional parameters exist; an unset one expands to "" like a
+		// real shell. Leaving "$2" literal made `awk "{print $2}"` pass the
+		// text through to awk instead of an empty field.
+		return "", j + 1, true
 	}
 	k := j
 	for k < len(s) && (s[k] == '_' || s[k] >= '0' && s[k] <= '9' ||
@@ -266,6 +329,11 @@ func lookupVar(s string, i int, vc *varCtx) (string, int, bool) {
 // `cd` never touches the process environment), everything else from the
 // environment.
 func varValue(name string, vc *varCtx) (string, bool) {
+	if vc != nil && vc.vars != nil {
+		if v, ok := vc.vars[name]; ok {
+			return v, true
+		}
+	}
 	switch name {
 	case "PWD":
 		if vc != nil && vc.cwd != "" {
@@ -314,11 +382,24 @@ func quoteToken(t string) string {
 	if t == ">" || t == ">>" || t == "2>" || t == "2>>" || t == "1>" || t == "1>>" {
 		return t
 	}
+	// [v0.3.8] fd-copy operators must stay operators. They contain `>`, so the
+	// generic branch below single-quoted them, and re-tokenizing that quote-marked
+	// word made `2>&1` a literal argument (`echo hi 2>&1` printed "hi 2>&1",
+	// `ls x 2>&1` tried to stat a file named 2>&1).
+	if _, _, ok := splitFDcopy(t); ok {
+		return t
+	}
 	if t == "" {
 		return "''"
 	}
 	if !strings.ContainsAny(t, " \t\n\"'\\|>") {
 		return t
+	}
+	// [v0.3.8 requote] Prefer double quotes: single quotes turn `$` into a
+	// literal, so a token that had a variable in it (`echo "x $HOME"`) came
+	// back from the pipeline split as the literal text `x $HOME`.
+	if !strings.ContainsAny(t, "\"`\\") {
+		return `"` + t + `"`
 	}
 	return "'" + strings.ReplaceAll(t, "'", `'\''`) + "'"
 }
@@ -446,4 +527,140 @@ func splitList(line string) ([]listItem, error) {
 		items = append(items, listItem{Op: op, Cmd: cmd})
 	}
 	return items, nil
+}
+
+// stripPattern implements ${VAR#pat}/${VAR##pat}/${VAR%pat}/${VAR%%pat} for
+// the `*`/`*/` patterns that appear in real agent scripts (`${P##*/}`).
+func stripPattern(v, pat string, op string) string {
+	// [v0.3.8] filepath.Match refuses to let `*` cross `/`, so `${HOME##*/}`
+	// (the classic "basename via parameter expansion") never matched and the
+	// literal path came back. Shell patterns let `*` span the whole string.
+	match := func(pat, v string) bool { return shellGlobMatch(pat, v) }
+	// longest/shortest prefix strip
+	if op == "#" || op == "##" {
+		runes := []rune(v)
+		best := -1
+		for i := 0; i <= len(runes); i++ {
+			if match(pat, string(runes[:i])) {
+				best = i
+				if op == "#" {
+					break
+				}
+			}
+		}
+		if best >= 0 {
+			return string(runes[best:])
+		}
+		return v
+	}
+	runes := []rune(v)
+	best := -1
+	for i := len(runes); i >= 0; i-- {
+		if match(pat, string(runes[i:])) {
+			best = i
+			if op == "%" {
+				break
+			}
+		}
+	}
+	if best >= 0 {
+		return string(runes[:best])
+	}
+	return v
+}
+
+// quotedMark prefixes a token whose characters came from quotes; such a word
+// must never be glob-expanded (`find . -name "*.go"` has to reach find intact).
+const quotedMark = "\x01"
+
+// hasGlobMeta reports whether a word contains unquoted glob metacharacters.
+func hasGlobMeta(s string) bool {
+	return strings.ContainsAny(s, "*?[")
+}
+
+// expandGlob turns `*.txt` into the sorted matches in the runner's cwd.
+// [v0.3.8] There was no pathname expansion at all: `ls *.log` reached the
+// builtin as the literal word "*.log" and failed with exit 1, `echo *.txt`
+// printed "*.txt" — an agent reading that concluded the directory was empty.
+// A pattern with no match is kept literally, exactly like POSIX.
+func expandGlob(word string, vc *varCtx) []string {
+	if !hasGlobMeta(word) {
+		return []string{word}
+	}
+	dir, base := filepath.Split(word)
+	root := dir
+	if root == "" {
+		root = "."
+	}
+	if vc != nil && vc.cwd != "" && !filepath.IsAbs(root) {
+		root = filepath.Join(vc.cwd, root)
+	}
+	if _, err := os.Stat(root); err != nil {
+		return []string{word}
+	}
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		return []string{word}
+	}
+	var hits []string
+	for _, e := range ents {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") && !strings.HasPrefix(base, ".") {
+			continue
+		}
+		if ok, _ := filepath.Match(base, name); ok {
+			hits = append(hits, dir+name)
+		}
+	}
+	if len(hits) == 0 {
+		return []string{word}
+	}
+	sort.Strings(hits)
+	return hits
+}
+
+// isAssignment reports whether tok is a bare `NAME=value` shell assignment.
+func isAssignment(tok string) (string, string, bool) {
+	if tok == "" || tok[0] == '=' {
+		return "", "", false
+	}
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return "", "", false
+	}
+	name := tok[:eq]
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || (i > 0 && c >= '0' && c <= '9') {
+			continue
+		}
+		return "", "", false
+	}
+	return name, tok[eq+1:], true
+}
+
+// shellGlobMatch matches `s` against a shell pattern where `*` also crosses `/`.
+func shellGlobMatch(pat, s string) bool {
+	var b strings.Builder
+	b.WriteString("^")
+	for _, c := range pat {
+		switch c {
+		case '*':
+			b.WriteString(".*")
+		case '?':
+			b.WriteString(".")
+		case '.':
+			b.WriteString("\\.")
+		case '+', '(', ')', '|', '^', '$', '{', '}', '[', ']', '\\':
+			b.WriteString("\\" + string(c))
+		default:
+			b.WriteRune(c)
+		}
+	}
+	b.WriteString("$")
+	re, err := regexp.Compile(b.String())
+	if err != nil {
+		return false
+	}
+	return re.MatchString(s)
 }

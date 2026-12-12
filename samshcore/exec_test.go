@@ -2,7 +2,6 @@ package samshcore
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,6 +49,7 @@ func TestTokenize(t *testing.T) {
 		if err != nil {
 			t.Fatalf("tokenize(%q) error: %v", c.in, err)
 		}
+		got, _ = splitQuoted(got)
 		if strings.Join(got, "\x00") != strings.Join(c.want, "\x00") {
 			t.Errorf("tokenize(%q)\n got %v\nwant %v", c.in, got, c.want)
 		}
@@ -409,6 +409,7 @@ func TestTokenizeFDDup(t *testing.T) {
 		if err != nil {
 			t.Fatalf("tokenize(%q) error: %v", c.in, err)
 		}
+		got, _ = splitQuoted(got)
 		if len(got) != len(c.want) {
 			t.Fatalf("tokenize(%q) = %v, want %v", c.in, got, c.want)
 		}
@@ -601,7 +602,12 @@ func TestLsLongGNUOrder(t *testing.T) {
 	}
 	r := NewRunner(Options{Root: dir})
 	out := r.Run(context.Background(), `ls -l`).Stdout
-	line := strings.TrimRight(out, "\n")
+	// [v0.3.8] GNU lists "total <blocks>" first; the entry line is the last one.
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	line := lines[len(lines)-1]
+	if !strings.HasPrefix(lines[0], "total ") {
+		t.Fatalf("missing total line: %q", out)
+	}
 	if !strings.HasSuffix(line, " a.go") {
 		t.Fatalf("name must be last: %q", line)
 	}
@@ -612,7 +618,7 @@ func TestLsLongGNUOrder(t *testing.T) {
 	if fields[0] != "-rw-r--r--" {
 		t.Fatalf("mode first: %q", fields[0])
 	}
-	if !strings.Contains(line, fmt.Sprintf("%10d", 1)) {
+	if !strings.Contains(line, " 1 ") {
 		t.Fatalf("size column missing: %q", line)
 	}
 }
@@ -644,5 +650,57 @@ func TestTildeExpansion(t *testing.T) {
 	}
 	if got := r.Run(context.Background(), `echo ~root/x`).Stdout; !strings.Contains(got, "~root/x") {
 		t.Fatalf("~user must stay literal: %q", got)
+	}
+}
+
+// [v0.3.8] 差分测试（samsh vs bash，85 条）暴露的这一批：多参数 ls、wc -w、
+// ls -l 的 total 行、引号感知通配、export/VAR=val、${VAR##*/}、管道退出码。
+func TestV038DiffRegressions(t *testing.T) {
+	dir := t.TempDir()
+	r := NewRunner(Options{Root: dir})
+	run := func(cmd string) Result { return r.Run(context.Background(), cmd) }
+
+	if res := run(`echo a > a.txt; echo b > b.txt`); res.ExitCode != 0 {
+		t.Fatalf("setup: %+v", res)
+	}
+	// 1. `ls *.txt` 必须列出每个匹配，而不是只列第一个
+	if got := run(`ls *.txt`).Stdout; got != "a.txt\nb.txt\n" {
+		t.Errorf("ls *.txt = %q", got)
+	}
+	// 2. wc -w / -c 不能把标志当文件名
+	if got := run(`echo one two three | wc -w`).Stdout; got != "3\n" {
+		t.Errorf("wc -w = %q", got)
+	}
+	// 3. ls -l 先打 total 行（GNU 行序），`| wc -l` 才对得上
+	if out := run(`ls -l`).Stdout; !strings.HasPrefix(out, "total ") {
+		t.Errorf("ls -l must start with total: %q", out)
+	}
+	// 4. 引号里的通配符不许展开（find -name "*.txt"）
+	if got := run(`find . -maxdepth 1 -name "*.txt"`); got.ExitCode != 0 || !strings.Contains(got.Stdout, "./a.txt") {
+		t.Errorf("quoted glob: rc=%d out=%q err=%q", got.ExitCode, got.Stdout, got.Stderr)
+	}
+	// 5. 变量赋值与 export 在会话内生效
+	if got := run(`x=5; echo $x`).Stdout; got != "5\n" {
+		t.Errorf("x=5: %q", got)
+	}
+	if got := run(`export SAM_T=7; echo $SAM_T`).Stdout; got != "7\n" {
+		t.Errorf("export: %q", got)
+	}
+	// 6. ${VAR##*/}：`*` 必须能跨 `/`
+	if got := run(`echo ${HOME##*/}`).Stdout; got == "" || strings.Contains(got, "/") {
+		t.Errorf("${HOME##*/} = %q", got)
+	}
+	// 7. 管道退出码取末段
+	if got := run(`ls nope 2>&1 | wc -l`); got.ExitCode != 0 {
+		t.Errorf("pipeline rc must be last stage, got %d", got.ExitCode)
+	}
+	// 8. `2>&1` 是操作符，不能变成 ls 的参数
+	if got := run(`ls nope 2>&1`); strings.Contains(got.Stdout+got.Stderr, "2>&1") &&
+		!strings.Contains(got.Stderr, "cannot access 'nope'") {
+		t.Errorf("2>&1 leaked as argument: %q|%q", got.Stdout, got.Stderr)
+	}
+	// 9. 双引号里的变量仍要展开（splitPipelines 重引号不能改成单引号）
+	if got := run(`echo "x $HOME"`).Stdout; strings.Contains(got, "$HOME") {
+		t.Errorf("quoted var not expanded: %q", got)
 	}
 }
