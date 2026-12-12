@@ -828,6 +828,13 @@ func (r *Runner) shellInvocation(line string) (string, []string) {
 }
 
 // fence resolves a user path and guarantees it stays under Root.
+//
+// In Unrestricted mode the Root fence is off: cd may go anywhere and relative
+// paths resolve against Cwd() exactly as a real shell would. The old code
+// still ran the withinRoot check in Unrestricted mode, so after `cd` to a
+// directory outside Root every built-in (ls, cat, grep, …) silently resolved
+// relative paths back against Root — the command looked successful but read
+// the wrong files.
 func (r *Runner) fence(p string) (string, error) {
 	if p == "" {
 		p = "."
@@ -840,9 +847,11 @@ func (r *Runner) fence(p string) (string, error) {
 	}
 	if !filepath.IsAbs(p) {
 		base := r.Cwd()
-		root := filepath.Clean(r.Root)
-		if !withinRoot(base, root) {
-			base = root
+		if !r.Unrestricted {
+			root := filepath.Clean(r.Root)
+			if !withinRoot(base, root) {
+				base = root
+			}
 		}
 		p = filepath.Join(base, p)
 	}
