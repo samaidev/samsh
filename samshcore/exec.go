@@ -296,7 +296,9 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 		res.Stderr = ""
 		return &buf, res
 	}
-	if redir != nil {
+	if redir != nil && !redir.stderr {
+		// stdout file redirect: the pipeline content IS the redirected
+		// stream — write it out and report nothing on stdout.
 		if werr := r.writeRedirect(redir, buf.Bytes()); werr != nil {
 			res.ExitCode = 1
 			res.Err = werr.Error()
@@ -304,12 +306,29 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 		}
 		return nil, res
 	}
+	if redir != nil {
+		// [FIX 2026-12-12 stderr-redirect] A stderr file redirect (`2>file`)
+		// writes the STDERR stream, not the pipeline stdout. The old code
+		// wrote buf unconditionally, so `cmd 2>/dev/null` ate stdout — the
+		// on-device "echo RC=$? 吞掉整行" symptom.
+		if werr := r.writeRedirect(redir, []byte(res.Stderr)); werr != nil {
+			res.ExitCode = 1
+			res.Err = werr.Error()
+			res.Stderr += redir.path + ": " + werr.Error() + "\n"
+		} else {
+			res.Stderr = ""
+		}
+		return &buf, res
+	}
 	return &buf, res
 }
 
 type redirect struct {
-	path   string
-	append bool
+	path    string
+	append  bool
+	// stderr marks a redirect of the STDERR stream (`2>file` / `2>>file`).
+	// Everything else (`>file`, `>>file`, `1>file`) redirects stdout.
+	stderr bool
 	// dup reports an FD-copy redirect (`2>&1` / `>&1` / `>&2` …) instead of a
 	// file redirect: the stream is MERGED into the pipeline's stdout rather
 	// than written to a file. See the [FIX fd-dup] note in tokenize.
@@ -326,7 +345,7 @@ func parseRedirects(toks []string) ([]string, *redirect, error) {
 			if i+1 >= len(toks) {
 				return nil, nil, errors.New("syntax error: redirection without target")
 			}
-			red = &redirect{path: toks[i+1], append: strings.HasSuffix(t, ">>")}
+			red = &redirect{path: toks[i+1], append: strings.HasSuffix(t, ">>"), stderr: strings.HasPrefix(t, "2")}
 			i++
 		// [FIX fd-dup] FD copies (any `<fd><redirect>&<fd>` shape the tokenizer
 		// emits: `2>&1`, `>&1`, `>>&1`, `1>&2`, `2>&2`, …). `…>&1` merges the

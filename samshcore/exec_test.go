@@ -483,6 +483,50 @@ func TestFenceDevNullAndRootSlash(t *testing.T) {
 		}
 	})
 
+	t.Run("stderr file redirect keeps stdout (builtin)", func(t *testing.T) {
+		r := NewRunner(Options{Root: t.TempDir()})
+		res := r.Run(ctx, "echo hi 2>/dev/null")
+		if res.ExitCode != 0 || res.Err != "" {
+			t.Fatalf("exit=%d err=%q stderr=%q", res.ExitCode, res.Err, res.Stderr)
+		}
+		if strings.TrimSpace(res.Stdout) != "hi" {
+			t.Fatalf("stdout=%q", res.Stdout)
+		}
+	})
+
+	t.Run("stderr file redirect keeps stdout (external)", func(t *testing.T) {
+		r := NewRunner(Options{Root: t.TempDir(), Unrestricted: true})
+		res := r.Run(ctx, "printf hi 2>/dev/null")
+		if res.ExitCode != 0 || res.Err != "" {
+			t.Fatalf("exit=%d err=%q stderr=%q", res.ExitCode, res.Err, res.Stderr)
+		}
+		if strings.TrimSpace(res.Stdout) != "hi" {
+			t.Fatalf("stdout=%q", res.Stdout)
+		}
+	})
+
+	t.Run("stderr file redirect captures stderr to file", func(t *testing.T) {
+		r := NewRunner(Options{Root: t.TempDir()})
+		// ls writes ONLY to stderr here; the redirect must land it in
+		// err.txt (inside the fence root), which cat then prints.
+		// ls writes ONLY to stderr here; the redirect must land it in
+		// err.txt (inside the fence root), which cat then prints. The probe
+		// path is RELATIVE on purpose: a fenced runner rejects absolute
+		// argument paths outside its root by design.
+		res := r.Run(ctx, "ls no-such-file-xyz 2>err.txt ; cat err.txt")
+		if res.ExitCode != 0 || res.Err != "" {
+			t.Fatalf("exit=%d err=%q stderr=%q", res.ExitCode, res.Err, res.Stderr)
+		}
+		if strings.TrimSpace(res.Stdout) == "" {
+			t.Fatalf("stdout empty — stderr redirect did not capture: stderr=%q", res.Stderr)
+		}
+		// ls error text differs across platforms ("No such file" vs
+		// "no such file") — compare case-insensitively.
+		if !strings.Contains(strings.ToLower(res.Stdout), "no such file") {
+			t.Fatalf("stdout=%q", res.Stdout)
+		}
+	})
+
 	t.Run("fence still rejects outside paths", func(t *testing.T) {
 		out := t.TempDir()
 		inner := filepath.Join(out, "fence")
