@@ -3,6 +3,7 @@ package samshcore
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"unicode"
@@ -38,7 +39,9 @@ func tokenize(s string) ([]string, error) {
 			if j < 0 {
 				return nil, errors.New("syntax error: unterminated single quote")
 			}
-			cur.WriteString(s[i+1 : i+1+j])
+			// [v0.3.6 quote-literal] 单引号里的 `$` 是字面量：打上哨兵，
+			// 展开阶段（expandWords）跳过它，避免 `echo '$HOME'` 被展开。
+			cur.WriteString(strings.ReplaceAll(s[i+1:i+1+j], "$", literalDollar))
 			i += j + 1
 		case '"':
 			inTok = true
@@ -48,7 +51,12 @@ func tokenize(s string) ([]string, error) {
 				if s[i] == '\\' && i+1 < len(s) {
 					switch s[i+1] {
 					case '"', '\\', '$', '`':
-						cur.WriteByte(s[i+1])
+						// `\$` must stay literal through expansion.
+						if s[i+1] == '$' {
+							cur.WriteString(literalDollar)
+						} else {
+							cur.WriteByte(s[i+1])
+						}
 						i++
 						continue
 					}
@@ -78,7 +86,12 @@ func tokenize(s string) ([]string, error) {
 				continue
 			}
 			if i+1 < len(s) {
-				cur.WriteByte(s[i+1])
+				// `\$` outside quotes is literal too — same sentinel rule.
+				if s[i+1] == '$' {
+					cur.WriteString(literalDollar)
+				} else {
+					cur.WriteByte(s[i+1])
+				}
 				i++
 			}
 		case '|':
@@ -117,6 +130,132 @@ func tokenize(s string) ([]string, error) {
 	}
 	flush()
 	return toks, nil
+}
+
+// literalDollar marks a `$` that must survive expansion: it came from single
+// quotes or from `\$`. Restored to a plain `$` after expansion.
+const literalDollar = "\x00"
+
+// varCtx carries the values `$?` and `$PWD` need. Environment lookups fall
+// back to the process environment, so a nil ctx is still usable.
+type varCtx struct {
+	cwd  string
+	exit int
+}
+
+// expandWords performs the shell's parameter expansion on already-tokenized
+// words. [v0.3.6] Before this, samsh never expanded anything: `echo $HOME`
+// printed the literal text `$HOME`, `cd $HOME` tried to enter a directory
+// named `$HOME`, and an agent reading that concluded "the shell is emulated
+// / broken" (the on-device "变量不展开，像是个假 shell" report). Expansion is
+// what makes builtins (echo) and externals (`ls $DIR`) agree with a real shell.
+func expandWords(words []string, vc *varCtx) []string {
+	out := make([]string, len(words))
+	for i, w := range words {
+		out[i] = expandString(w, vc)
+	}
+	return out
+}
+
+// expandString expands $NAME, ${NAME}, $? and $PWD inside one word.
+// Unknown names expand to the empty string, as in POSIX.
+func expandString(s string, vc *varCtx) string {
+	if !strings.ContainsAny(s, "$\x00") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == 0 { // literalDollar
+			b.WriteByte('$')
+			continue
+		}
+		if c != '$' {
+			b.WriteByte(c)
+			continue
+		}
+		val, next, ok := lookupVar(s, i, vc)
+		if !ok {
+			b.WriteByte('$')
+			continue
+		}
+		b.WriteString(val)
+		i = next - 1
+	}
+	return b.String()
+}
+
+// lookupVar reads the variable starting at s[i]=='$'. next is the index just
+// past the reference.
+func lookupVar(s string, i int, vc *varCtx) (string, int, bool) {
+	j := i + 1
+	if j >= len(s) {
+		return "", i + 1, false
+	}
+	if s[j] == '{' {
+		k := strings.IndexByte(s[j+1:], '}')
+		if k < 0 {
+			return "", i + 1, false
+		}
+		name := s[j+1 : j+1+k]
+		// ${NAME:-default} / ${NAME-default}: empty/unset fallbacks.
+		if p := strings.Index(name, ":-"); p >= 0 {
+			base, def := name[:p], name[p+2:]
+			if v, ok := varValue(base, vc); ok && v != "" {
+				return v, j + k + 2, true
+			}
+			return def, j + k + 2, true
+		}
+		v, _ := varValue(name, vc)
+		return v, j + k + 2, true
+	}
+	// $? and $$ are single-character specials.
+	if s[j] == '?' || s[j] == '$' || s[j] == '#' || s[j] == '@' || s[j] == '*' {
+		switch s[j] {
+		case '?':
+			if vc == nil {
+				return "0", j + 1, true
+			}
+			return strconv.Itoa(vc.exit), j + 1, true
+		case '$':
+			return strconv.Itoa(os.Getpid()), j + 1, true
+		case '#':
+			return "0", j + 1, true
+		}
+		return "", j + 1, true
+	}
+	if s[j] >= '0' && s[j] <= '9' {
+		// Positional parameters are not a thing here; keep the text as-is.
+		return "", i + 1, false
+	}
+	k := j
+	for k < len(s) && (s[k] == '_' || s[k] >= '0' && s[k] <= '9' ||
+		s[k] >= 'a' && s[k] <= 'z' || s[k] >= 'A' && s[k] <= 'Z') {
+		k++
+	}
+	if k == j {
+		return "", i + 1, false
+	}
+	v, _ := varValue(s[j:k], vc)
+	return v, k, true
+}
+
+// varValue resolves one variable name. PWD comes from the runner (a builtin
+// `cd` never touches the process environment), everything else from the
+// environment.
+func varValue(name string, vc *varCtx) (string, bool) {
+	switch name {
+	case "PWD":
+		if vc != nil && vc.cwd != "" {
+			return vc.cwd, true
+		}
+	case "OLDPWD":
+	}
+	if v, ok := os.LookupEnv(name); ok {
+		return v, true
+	}
+	return "", false
 }
 
 // splitPipelines splits on unquoted | into stage strings.

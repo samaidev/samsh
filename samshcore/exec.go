@@ -43,6 +43,21 @@ type Runner struct {
 	Shell string
 }
 
+// varCtxKey carries the per-Run expansion context ($?, $PWD). It lives in the
+// context so parallel runs of one Runner cannot race (Runner itself is never
+// mutated).
+type varCtxKey struct{}
+
+func withVarCtx(ctx context.Context, r *Runner) (context.Context, *varCtx) {
+	vc := &varCtx{cwd: r.Cwd()}
+	return context.WithValue(ctx, varCtxKey{}, vc), vc
+}
+
+func vcOf(ctx context.Context) *varCtx {
+	vc, _ := ctx.Value(varCtxKey{}).(*varCtx)
+	return vc
+}
+
 // Cwd returns the logical working directory.
 func (r *Runner) Cwd() string {
 	if r.CwdPath == "" {
@@ -56,6 +71,7 @@ func (r *Runner) Cwd() string {
 // Runner is mutated, so parallel callers (run_batch) cannot race.
 func (r *Runner) RunWithTimeout(ctx context.Context, line string, timeout time.Duration) Result {
 	start := time.Now()
+	ctx, _ = withVarCtx(ctx, r) // 一次 Run 一个展开上下文，$? 在列表内连续
 	res := r.runWithTimeout(ctx, line, timeout)
 	res.Millis = float64(time.Since(start).Microseconds()) / 1000.0
 	return res
@@ -64,6 +80,7 @@ func (r *Runner) RunWithTimeout(ctx context.Context, line string, timeout time.D
 // Run executes a command string and reports how long it took.
 func (r *Runner) Run(ctx context.Context, line string) Result {
 	start := time.Now()
+	ctx, _ = withVarCtx(ctx, r)
 	res := r.run(ctx, line)
 	res.Millis = float64(time.Since(start).Microseconds()) / 1000.0
 	return res
@@ -74,6 +91,16 @@ func (r *Runner) run(ctx context.Context, line string) Result {
 }
 
 func (r *Runner) runWithTimeout(ctx context.Context, line string, timeout time.Duration) Result {
+	res := r.runLine(ctx, line, timeout)
+	if vc := vcOf(ctx); vc != nil {
+		vc.exit = res.ExitCode
+	}
+	return res
+}
+
+// runLine is runWithTimeout without the $? bookkeeping, so every return path
+// (including the real-shell and cd fast paths) still updates `$?`.
+func (r *Runner) runLine(ctx context.Context, line string, timeout time.Duration) Result {
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return Result{}
@@ -260,6 +287,16 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 	}
 	if len(words) == 0 {
 		return nil, Result{}
+	}
+	// [v0.3.6 expand] 参数展开放在最后一遍 tokenize 之后：更早的分词只是
+	// 为了切 pipeline，重复展开会把 `echo $X`（X 里恰好含 $）展开两次。
+	vc := vcOf(ctx)
+	if vc != nil {
+		vc.cwd = r.Cwd() // builtin cd 只动 Runner，$PWD 要跟着走
+	}
+	words = expandWords(words, vc)
+	if redir != nil && redir.path != "" {
+		redir.path = expandString(redir.path, vc)
 	}
 
 	var buf bytes.Buffer

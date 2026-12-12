@@ -350,7 +350,7 @@ func biCat(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out
 }
 
 func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
-	long, all := false, false
+	long, all, byTime, reverse := false, false, false, false
 	var rest []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -365,6 +365,10 @@ func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *byt
 					long = true
 				case 'a':
 					all = true
+				case 't':
+					byTime = true
+				case 'r':
+					reverse = true
 				case '1': // one entry per line is the default output
 				default:
 					return Result{ExitCode: 2, Err: "ls: unsupported flag " + a}
@@ -394,30 +398,69 @@ func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *byt
 	if err != nil {
 		return Result{ExitCode: 1, Err: err.Error()}
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	type row struct {
+		name string
+		dir  bool
+		fi   os.FileInfo
+	}
+	rows := make([]row, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
 		if !all && strings.HasPrefix(name, ".") {
 			continue
 		}
-		if long {
-			fi, _ := e.Info()
-			suffix := ""
-			if e.IsDir() {
-				suffix = "/"
+		fi, _ := e.Info()
+		rows = append(rows, row{name: name, dir: e.IsDir(), fi: fi})
+	}
+	if byTime {
+		// `ls -lt`: newest first (real ls semantics), `-ltr` reverses it.
+		sort.SliceStable(rows, func(i, j int) bool {
+			var ti, tj time.Time
+			if rows[i].fi != nil {
+				ti = rows[i].fi.ModTime()
 			}
-			size := int64(0)
-			mod := time.Time{}
-			if fi != nil {
-				size, mod = fi.Size(), fi.ModTime()
+			if rows[j].fi != nil {
+				tj = rows[j].fi.ModTime()
 			}
-			fmt.Fprintf(out, "%s %10d %s %s%s\n", mod.Format("01-02 15:04"), size, modeString(e.IsDir()), name, suffix)
+			if ti.Equal(tj) {
+				return rows[i].name < rows[j].name
+			}
+			return ti.After(tj)
+		})
+	} else {
+		sort.Slice(rows, func(i, j int) bool { return rows[i].name < rows[j].name })
+	}
+	if reverse {
+		for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
+			rows[i], rows[j] = rows[j], rows[i]
+		}
+	}
+	for _, e := range rows {
+		name := e.name
+		if !long {
+			if e.dir {
+				name += "/"
+			}
+			out.WriteString(name + "\n")
 			continue
 		}
-		if e.IsDir() {
-			name += "/"
+		// [v0.3.6 ls-long-order] 输出顺序与 GNU `ls -l` 一致：
+		// mode 链接数 owner group size 月日时分 名字。
+		// 以前打成 "12-12 19:36 4096 drwxr-xr-x name"（时间在最前、名字在
+		// 最后），PC Guy 上的 agent 直接判断"这不是真 ls，是模拟文件系统"。
+		size := int64(0)
+		mod := time.Time{}
+		mode := "-rw-r--r--"
+		owner, group := "-", "-"
+		if e.fi != nil {
+			size, mod = e.fi.Size(), e.fi.ModTime()
+			mode = e.fi.Mode().String()
+			owner, group = fileOwnerGroup(e.fi)
+		} else if e.dir {
+			mode = "drwxr-xr-x"
 		}
-		out.WriteString(name + "\n")
+		fmt.Fprintf(out, "%s %2d %s %s %10d %s %s%s\n",
+			mode, 1, owner, group, size, mod.Format("Jan _2 15:04"), name, "")
 	}
 	return Result{}
 }
@@ -478,11 +521,26 @@ func builtinHandles(name string, args []string) bool {
 			if len(a) > 1 && a[0] == '-' {
 				for _, c := range a[1:] {
 					switch c {
-					case 'l', 'a', '1':
+					case 'l', 'a', '1', 't', 'r':
 					default:
 						return false
 					}
 				}
+			}
+		}
+		return true
+	case "find":
+		// [v0.3.6 find-gnu] 内置 find 其实是 fd 式的 `find PATTERN [ROOT]`，
+		// 而 GNU 的 `find PATH -name '*.go'` 会被它当成 pattern=PATH、
+		// root=*.go，静默返回空且 exit=1（0~2ms，没有任何提示）——PC Guy 上
+		// 的 agent 因此认定 "find 没有实现/文件系统是假的"。看到 GNU 谓词
+		// 就交给系统 find；真机上没有 find 时退回内置实现并显式报错。
+		for _, a := range args {
+			switch a {
+			case "-name", "-iname", "-path", "-type", "-maxdepth", "-mindepth",
+				"-mtime", "-mmin", "-size", "-newer", "-perm", "-exec", "-print",
+				"-print0", "-delete", "-user", "-group", "-not", "!", "-o", "-a":
+				return false
 			}
 		}
 		return true

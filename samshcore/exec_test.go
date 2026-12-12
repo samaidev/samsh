@@ -2,6 +2,7 @@ package samshcore
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -552,4 +553,74 @@ func TestFenceDevNullAndRootSlash(t *testing.T) {
 			t.Fatalf("expected fence rejection, got exit=%d err=%q", res.ExitCode, res.Err)
 		}
 	})
+}
+
+// [v0.3.6] 变量展开：`echo $HOME` 曾经打印字面量 "$HOME"，让 agent 以为
+// shell 是模拟的（PC Guy 会话里的原话：「echo "test $HOME" 输出 test $HOME，
+// 没有展开，这个 shell 可能不是 bash」）。
+func TestVarExpansion(t *testing.T) {
+	r := NewRunner(Options{Root: t.TempDir()})
+	t.Setenv("SAMSH_T1", "abc")
+	cases := []struct{ line, want string }{
+		{`echo $SAMSH_T1`, "abc\n"},
+		{`echo ${SAMSH_T1}`, "abc\n"},
+		{`echo "v=$SAMSH_T1"`, "v=abc\n"},
+		{`echo '$SAMSH_T1'`, "$SAMSH_T1\n"},
+		{`echo \$SAMSH_T1`, "$SAMSH_T1\n"},
+		{`echo ${SAMSH_UNSET_VAR:-def}`, "def\n"},
+		{`echo a${SAMSH_UNSET_VAR}b`, "ab\n"},
+	}
+	for _, c := range cases {
+		got := r.Run(context.Background(), c.line).Stdout
+		if got != c.want {
+			t.Fatalf("%s => %q want %q", c.line, got, c.want)
+		}
+	}
+	// $? 要跟着上一条命令走
+	res := r.Run(context.Background(), `false; echo $?`)
+	if strings.TrimSpace(res.Stdout) != "1" {
+		t.Fatalf("$? => %q want 1", res.Stdout)
+	}
+	// $PWD 跟着内置 cd 走（cd 不改进程环境）
+	sub := filepath.Join(r.Cwd(), "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.Run(context.Background(), `cd sub`)
+	if got := strings.TrimSpace(r.Run(context.Background(), `echo $PWD`).Stdout); got != sub {
+		t.Fatalf("$PWD => %q want %q", got, sub)
+	}
+}
+
+// [v0.3.6] ls -l 必须是 GNU 列序（mode 链接 owner group size 月日 时间 名字），
+// 名字在最后。以前打成 "12-12 19:36 4096 drwxr-xr-x name"。
+func TestLsLongGNUOrder(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRunner(Options{Root: dir})
+	out := r.Run(context.Background(), `ls -l`).Stdout
+	line := strings.TrimRight(out, "\n")
+	if !strings.HasSuffix(line, " a.go") {
+		t.Fatalf("name must be last: %q", line)
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 8 {
+		t.Fatalf("too few fields: %q", line)
+	}
+	if fields[0] != "-rw-r--r--" {
+		t.Fatalf("mode first: %q", fields[0])
+	}
+	if !strings.Contains(line, fmt.Sprintf("%10d", 1)) {
+		t.Fatalf("size column missing: %q", line)
+	}
+}
+
+// [v0.3.6] GNU find 的参数不能被内置 fd 式解析静默吃掉。
+func TestFindDelegatesGNU(t *testing.T) {
+	if !builtinHandles("find", []string{".", "-name", "*.go"}) {
+		return // 交给外部 find：正确
+	}
+	t.Fatal("GNU find must not be handled by the built-in")
 }
