@@ -173,24 +173,33 @@ func hasUnquotedNewline(line string) bool {
 // runList executes a `&&` / `||` / `;` list with shell short-circuiting.
 func (r *Runner) runList(ctx context.Context, items []listItem, timeout time.Duration) Result {
 	var last Result
+	var out, errOut strings.Builder
+	exit := 0
 	started := time.Now()
-	for i, it := range items {
+	for _, it := range items {
 		switch it.Op {
 		case "&&":
-			if last.ExitCode != 0 {
+			if exit != 0 {
 				continue
 			}
 		case "||":
-			if last.ExitCode == 0 {
+			if exit == 0 {
 				continue
 			}
 		}
 		last = r.runWithTimeout(ctx, it.Cmd, timeout)
+		// 每一段的输出都要累积：以前这里只留最后一段的 Result，
+		// `echo a; echo b` 会只吐 b（stdout 被"吞"掉的真实原因）。
+		out.WriteString(last.Stdout)
+		errOut.WriteString(last.Stderr)
+		exit = last.ExitCode
 		if last.TimedOut || ctx.Err() != nil {
 			break
 		}
-		_ = i
 	}
+	last.Stdout = out.String()
+	last.Stderr = errOut.String()
+	last.ExitCode = exit
 	last.Millis = float64(time.Since(started).Microseconds()) / 1000.0
 	return last
 }
@@ -261,7 +270,7 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 		res = fn(ctx, r, words[1:], stdin, &buf)
 		res.Builtin = name
 	} else {
-		out, code, stderr, err := r.execExternalWithTimeout(ctx, name, words[1:], stdin, timeout, redir != nil && redir.dup)
+		out, code, stderr, err := r.execExternalFd(ctx, name, words[1:], stdin, timeout, redir)
 		res = Result{ExitCode: code, Stderr: stderr}
 		if err != nil {
 			res.Err = err.Error()
@@ -286,6 +295,13 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 	// pipeline stdout instead of opening a file. For builtins the merge is an
 	// append (we only see the streams after the fact); externals already
 	// merged at the pipe level, so Stderr is empty there.
+	if redir != nil && redir.dup && redir.dupToStderr {
+		// stdout → stderr：管道缓冲区的内容属于 stderr 流。
+		merged := buf.String()
+		buf.Reset()
+		res.Stderr = merged + res.Stderr
+		return nil, res
+	}
 	if redir != nil && redir.dup {
 		if res.Stderr != "" {
 			if buf.Len() > 0 && !bytes.HasSuffix(buf.Bytes(), []byte("\n")) {
@@ -324,15 +340,41 @@ func (r *Runner) runSegmentWithTimeout(ctx context.Context, seg string, stdin *b
 }
 
 type redirect struct {
-	path    string
-	append  bool
+	path   string
+	append bool
 	// stderr marks a redirect of the STDERR stream (`2>file` / `2>>file`).
 	// Everything else (`>file`, `>>file`, `1>file`) redirects stdout.
 	stderr bool
-	// dup reports an FD-copy redirect (`2>&1` / `>&1` / `>&2` …) instead of a
-	// file redirect: the stream is MERGED into the pipeline's stdout rather
-	// than written to a file. See the [FIX fd-dup] note in tokenize.
+	// dup reports an FD-copy redirect (`2>&1` / `>&1` / `1>&2` …) instead of a
+	// file redirect: the stream is MERGED into another stream rather than
+	// written to a file. See the [FIX fd-dup] note in tokenize.
 	dup bool
+	// dupToStderr marks a stdout→stderr copy (`1>&2`): stdout must end up on
+	// the stderr stream. 以前所有 dup 都无条件并进 stdout，`echo x 1>&2` 会
+	// 反向落在 stdout 上（on-device 看到的"err 跑到 out 里"就是这个）。
+	dupToStderr bool
+}
+
+// splitFDcopy 解析 `<fd>>&<fd>` 形状（`2>&1` / `1>&2` / `>&1` / `>>&2`），
+// 返回源 fd、目标 fd。src 为空视作 1。
+func splitFDcopy(tok string) (src, dst string, ok bool) {
+	i := strings.Index(tok, ">&")
+	if i < 0 {
+		return "", "", false
+	}
+	head := strings.TrimRight(tok[:i], ">")
+	tail := tok[i+2:]
+	if tail != "1" && tail != "2" {
+		return "", "", false
+	}
+	switch head {
+	case "", "1", "2":
+		if head == "" {
+			head = "1"
+		}
+		return head, tail, true
+	}
+	return "", "", false
 }
 
 func parseRedirects(toks []string) ([]string, *redirect, error) {
@@ -356,8 +398,18 @@ func parseRedirects(toks []string) ([]string, *redirect, error) {
 		// (the streams stay separate), and stderr→stderr is trivially one.
 		// Either way: no file open, no fence.
 		default:
-			if strings.HasSuffix(t, ">&1") || strings.HasSuffix(t, ">&2") {
-				red = &redirect{dup: true}
+			if src, dst, ok := splitFDcopy(t); ok {
+				switch {
+				case src == "2" && dst == "1":
+					red = &redirect{dup: true} // stderr 并进 stdout
+				case dst == "2":
+					red = &redirect{dup: true, dupToStderr: true} // stdout 并进 stderr；2>&2 为恒等
+				default:
+					// `>&1` / `1>&1`：stdout → stdout，语义上是恒等，
+					// 但保留历史上的"顺带把 stderr 也并过来"行为（对
+					// stderr 为空的命令完全等价，agent 侧只依赖这一条）。
+					red = &redirect{dup: true}
+				}
 			} else {
 				words = append(words, t)
 			}
@@ -400,6 +452,15 @@ const pipeGrace = 150 * time.Millisecond
 // hostage until a 25-60 s agent timeout.
 func (r *Runner) execExternal(ctx context.Context, name string, args []string, stdin *bytes.Buffer) ([]byte, int, string, error) {
 	return r.execExternalWithTimeout(ctx, name, args, stdin, r.Timeout, false)
+}
+
+// execExternalFd 依据 dup 重定向的方向选择子进程的 fd 接线。
+func (r *Runner) execExternalFd(ctx context.Context, name string, args []string, stdin *bytes.Buffer, timeout time.Duration, red *redirect) ([]byte, int, string, error) {
+	if red != nil && red.dup && red.dupToStderr {
+		out, code, stderr, err := r.execExternalWithTimeout(ctx, name, args, stdin, timeout, false)
+		return nil, code, string(out) + stderr, err
+	}
+	return r.execExternalWithTimeout(ctx, name, args, stdin, timeout, red != nil && red.dup)
 }
 
 func (r *Runner) execExternalWithTimeout(ctx context.Context, name string, args []string, stdin *bytes.Buffer, timeout time.Duration, mergeStderr bool) ([]byte, int, string, error) {

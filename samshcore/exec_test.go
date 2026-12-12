@@ -349,10 +349,10 @@ func TestCommandLists(t *testing.T) {
 		want string
 		code int
 	}{
-		{"echo a && echo b", "b", 0},
+		{"echo a && echo b", "a\nb", 0},
 		{"false && echo no", "", 1},
 		{"false || echo fallback", "fallback", 0},
-		{"echo one; echo two", "two", 0},
+		{"echo one; echo two", "one\ntwo", 0},
 		{"echo 'a; b'", "a; b", 0},
 		{"echo \"x && y\"", "x && y", 0},
 	}
@@ -369,6 +369,19 @@ func TestCommandLists(t *testing.T) {
 	}
 	if res.ExitCode != 1 {
 		t.Fatalf("exit code not propagated: %+v", res)
+	}
+	// 每段输出都要保留，不能只剩最后一段（v0.3.4 的 `;` 列表会吞掉前面的 stdout）。
+	res = r.Run(context.Background(), "echo one; echo two")
+	if strings.TrimSpace(res.Stdout) != "one\ntwo" {
+		t.Fatalf("; list lost earlier stdout: %q", res.Stdout)
+	}
+	// stderr 与 stdout 必须各自成流：`2>` 不能把 stdout 一并吞掉。
+	res = r.Run(context.Background(), "echo out; echo err 1>&2")
+	if strings.TrimSpace(res.Stdout) != "out" {
+		t.Fatalf("stdout polluted/lost with stderr present: stdout=%q stderr=%q", res.Stdout, res.Stderr)
+	}
+	if !strings.Contains(res.Stderr, "err") {
+		t.Fatalf("stderr lost: %+v", res)
 	}
 	// A semicolon after a failing command still runs the next one.
 	res = r.Run(context.Background(), "false; echo after")
