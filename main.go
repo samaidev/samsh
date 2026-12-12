@@ -21,8 +21,10 @@ import (
 	"runtime"
 )
 
-// version is stamped by the release build with -ldflags "-X main.version=..."
-var version = "0.3.1"
+// version 默认取 samshcore.BuildVersion（单一事实源），发布构建仍可用
+// -ldflags "-X main.version=..." 覆盖。此前这里硬编码 0.3.1，而 BuildVersion
+// 已到 0.3.4，导致手工构建/上传的发布件自报 0.3.1（v0.3.4 六个二进制实测如此）。
+var version = samshcore.BuildVersion
 
 func main() {
 	if len(os.Args) < 2 {
