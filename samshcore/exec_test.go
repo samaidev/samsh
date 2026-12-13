@@ -870,3 +870,68 @@ func TestTildeRedirectAndNewBuiltins(t *testing.T) {
 		t.Fatalf("chmod: %q", res.Stdout)
 	}
 }
+
+// TestSourceAndDotGotoRealShell: `source`, `.`, and `eval` are shell built-ins
+// samsh does not implement. They must be handed to the real shell so that
+// `source venv/bin/activate && python server.py` actually runs python instead
+// of failing with "source: not found" (exit 127) and short-circuiting.
+func TestSourceAndDotGotoRealShell(t *testing.T) {
+	if isWindows() {
+		t.Skip("needs POSIX shell")
+	}
+	r := NewRunner(Options{Root: t.TempDir(), Unrestricted: true})
+
+	// `source` must go to real shell (not exit 127 "source: not found").
+	res := r.Run(context.Background(), "source /dev/null && echo ok")
+	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "ok") {
+		t.Errorf("source /dev/null && echo ok: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+
+	// `.` (dot) must also go to real shell.
+	res = r.Run(context.Background(), ". /dev/null && echo ok")
+	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "ok") {
+		t.Errorf(". /dev/null && echo ok: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+
+	// `eval` must go to real shell.
+	res = r.Run(context.Background(), `eval "echo hello"`)
+	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "hello") {
+		t.Errorf(`eval "echo hello": exit=%d stdout=%q`, res.ExitCode, res.Stdout)
+	}
+
+	// `nohup CMD && CMD` must go to real shell (job control + state).
+	// Use `nohup true` so it works even without `setsid` in PATH.
+	res = r.Run(context.Background(), "nohup true && echo done")
+	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "done") {
+		t.Errorf("nohup true && echo done: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+}
+
+// TestNeedsRealShellBuiltinDetection tests the detection logic directly.
+func TestNeedsRealShellBuiltinDetection(t *testing.T) {
+	cases := []struct {
+		line string
+		want bool
+	}{
+		{"source venv/bin/activate", true},
+		{"source venv/bin/activate && python server.py", true},
+		{". ./env.sh", true},
+		{". /etc/profile", true},
+		{"eval 'echo hi'", true},
+		{"exec python server.py", true},
+		{"nohup setsid echo hi && echo done", true},
+		{"setsid echo hi && echo done", true},
+		// Not shell builtins:
+		{"./script.sh", false},
+		{"echo hello", false},
+		{"ls -la", false},
+		{"cat file.txt | grep foo", false},
+		{"cd /tmp && ls", false},
+	}
+	for _, c := range cases {
+		got := needsRealShell(c.line)
+		if got != c.want {
+			t.Errorf("needsRealShell(%q) = %v, want %v", c.line, got, c.want)
+		}
+	}
+}

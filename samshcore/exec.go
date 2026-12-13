@@ -247,7 +247,107 @@ func needsRealShell(line string) bool {
 	// behaviour was `for: not found` (exit 127) — an agent writing the single
 	// most common bash idiom (`for f in *.go; do …; done`) got "this shell is
 	// broken". Hand the whole line to the system shell instead.
-	return startsControlStatement(line)
+	if startsControlStatement(line) {
+		return true
+	}
+	// [v0.3.10] Shell built-ins we do not implement: `source`, `.` (dot),
+	// `eval`, `set`, `alias`, `exec`. These mutate the current shell's state
+	// (functions, aliases, options, environment) and cannot be emulated by
+	// spawning an external process — `source venv/bin/activate` would become
+	// `exec("source", …)` → exit 127, short-circuiting the `&&` chain so the
+	// real command never runs. Also detect `nohup`/`setsid` as a list head
+	// when followed by `&&`: the wrapper output (`nohup setsid CMD > /dev/null
+	// 2>&1 &`) is pure shell syntax samsh cannot parse (the trailing `&` is
+	// background, not a pipeline).
+	return usesShellBuiltin(line)
+}
+
+// usesShellBuiltin reports whether the line contains a shell built-in that
+// samsh does not implement. We check the first word of each `&&`/`||`/`;`
+// segment so that `nohup setsid source x && python y` is caught, and we also
+// catch `source`/`.`/`eval` anywhere as a bare word.
+func usesShellBuiltin(line string) bool {
+	// Fast path: check the whole line for bare keywords that are always
+	// shell-only when they appear as a command word.
+	// `source` is never an external program on POSIX.
+	if isCommandWord(line, "source") || isCommandWord(line, "eval") ||
+		isCommandWord(line, "exec") || isCommandWord(line, "alias") {
+		return true
+	}
+	// `.` (dot) as a command: `. venv/bin/activate` or `. ./env.sh`.
+	// Distinguish from `.` as a path (./script) or in `source.` regex.
+	if dotAsCommand(line) {
+		return true
+	}
+	// `nohup` or `setsid` at the start of the line with `&&` later: the
+	// combination involves shell job control (`&`) or state mutation that
+	// samsh's in-process executor cannot handle faithfully.
+	if (startsWithWord(line, "nohup") || startsWithWord(line, "setsid")) &&
+		strings.Contains(line, "&&") {
+		return true
+	}
+	return false
+}
+
+// isCommandWord reports whether `word` appears as a standalone command word
+// in the line (preceded by start, space, `;`, `&&`, `||`, or `|`).
+func isCommandWord(line, word string) bool {
+	n := len(word)
+	for i := 0; i+n <= len(line); i++ {
+		if line[i:i+n] != word {
+			continue
+		}
+		// Check the boundary before the word.
+		if i > 0 {
+			c := line[i-1]
+			if c != ' ' && c != '\t' && c != ';' && c != '&' && c != '|' {
+				continue
+			}
+		}
+		// Check the boundary after the word.
+		j := i + n
+		if j < len(line) {
+			c := line[j]
+			if c != ' ' && c != '\t' && c != ';' && c != '\n' {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// startsWithWord reports whether the line starts with `word` followed by a
+// space or tab (after optional leading whitespace).
+func startsWithWord(line, word string) bool {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if !strings.HasPrefix(line[i:], word) {
+		return false
+	}
+	j := i + len(word)
+	return j >= len(line) || line[j] == ' ' || line[j] == '\t'
+}
+
+// dotAsCommand reports whether the line uses `.` as the dot (source) builtin:
+// a leading `.` followed by a space and a path argument.
+func dotAsCommand(line string) bool {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	// Must start with ". " or "./" is a path, not dot-command.
+	if i >= len(line) || line[i] != '.' {
+		return false
+	}
+	j := i + 1
+	if j >= len(line) {
+		return false
+	}
+	// `. ` or `.\t` → dot command. `./` → relative path, not a builtin.
+	return line[j] == ' ' || line[j] == '\t'
 }
 
 // hasUnquotedNewline reports whether the line breaks outside any quotes.
