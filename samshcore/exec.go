@@ -417,7 +417,15 @@ func stripCD(line string) (string, bool) {
 			return "", false
 		}
 	}
-	return strings.Join(toks[1:], " "), true
+	// [v0.3.11 cd-mark] Tokenize marks quote-derived words with quotedMark so
+	// glob expansion leaves them alone. Here the line is only a `cd`, and the
+	// mark was reaching doCD: on Windows every backslash path carries it, so
+	// `cd C:\dir` failed with "no such directory: \x01C:\dir". Drop it.
+	args := make([]string, 0, len(toks)-1)
+	for _, t := range toks[1:] {
+		args = append(args, strings.TrimPrefix(t, quotedMark))
+	}
+	return strings.Join(args, " "), true
 }
 
 func (r *Runner) doCD(target string) Result {
@@ -923,6 +931,14 @@ func (r *Runner) shellInvocation(line string) (string, []string) {
 	}
 	if isWindows() {
 		return "cmd", []string{"/c", line}
+	}
+	// [v0.3.10] The auto path used to hard-code /bin/sh, but the lines that
+	// reach it are bash-isms (`source venv/bin/activate`, `for f in *; do`,
+	// `[[ ... ]]`): dash rejected `source` with exit 127 and the `&&` chain
+	// short-circuited. Prefer bash when it exists; /bin/sh stays the fallback
+	// for minimal images.
+	if _, err := exec.LookPath("bash"); err == nil {
+		return "bash", []string{"-c", line}
 	}
 	return "/bin/sh", []string{"-c", line}
 }
