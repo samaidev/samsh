@@ -631,6 +631,11 @@ func TestVarExpansion(t *testing.T) {
 		{`echo a${SAMSH_UNSET_VAR}b`, "ab\n"},
 	}
 	for _, c := range cases {
+		if isWindows() && c.line == `echo \$SAMSH_T1` {
+			// Windows 上 `\` 是路径分隔符，不是转义符（见 backslashEscapes），
+			// 所以 `\$X` 原样保留。
+			continue
+		}
 		got := r.Run(context.Background(), c.line).Stdout
 		if got != c.want {
 			t.Fatalf("%s => %q want %q", c.line, got, c.want)
@@ -674,7 +679,8 @@ func TestLsLongGNUOrder(t *testing.T) {
 	if len(fields) < 8 {
 		t.Fatalf("too few fields: %q", line)
 	}
-	if fields[0] != "-rw-r--r--" {
+	// Windows 没有 POSIX 权限位：Go 统一报 -rw-rw-rw-，所以只在 POSIX 上钉死。
+	if !isWindows() && fields[0] != "-rw-r--r--" {
 		t.Fatalf("mode first: %q", fields[0])
 	}
 	if !strings.Contains(line, " 1 ") {
@@ -844,7 +850,13 @@ func TestV039PortableCore(t *testing.T) {
 func TestTildeRedirectAndNewBuiltins(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
-	r := NewRunner(Options{Root: "/"})
+	// Windows 上 filepath.Clean("/") 是*当前盘*的根，~ 落在别的盘时会被
+	// fence 拒掉。这里按 HOME 所在卷取根。
+	root := "/"
+	if isWindows() {
+		root = filepath.VolumeName(dir) + `\`
+	}
+	r := NewRunner(Options{Root: root})
 	run := func(cmd string) Result { return r.Run(context.Background(), cmd) }
 
 	if res := run(`printf "hi\n" > ~/log.txt`); res.ExitCode != 0 {
@@ -933,5 +945,40 @@ func TestNeedsRealShellBuiltinDetection(t *testing.T) {
 		if got != c.want {
 			t.Errorf("needsRealShell(%q) = %v, want %v", c.line, got, c.want)
 		}
+	}
+}
+
+// [v0.3.11 cd-mark] stripCD re-joined tokenizer output including the internal
+// quote mark, so `cd "my dir"` reached doCD as "\x01my dir" and failed with
+// "no such directory". On Windows every backslash path carries the mark, which
+// broke `cd C:\...` outright.
+func TestCDQuotedPathAndQuotedMarkName(t *testing.T) {
+	base := t.TempDir()
+	quoted := filepath.Join(base, "with space")
+	if err := os.MkdirAll(quoted, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRunner(Options{Root: base})
+	if res := r.Run(context.Background(), `cd "with space"`); res.ExitCode != 0 {
+		t.Fatalf("cd quoted dir failed: %+v", res)
+	}
+	if r.Cwd() != quoted {
+		t.Fatalf("Cwd = %q, want %q", r.Cwd(), quoted)
+	}
+	if isWindows() {
+		return
+	}
+	// A real \x01 inside a directory name must survive: it is a legal Unix
+	// filename byte, not only a tokenizer marker.
+	special := filepath.Join(base, "ctl\x01dir")
+	if err := os.MkdirAll(special, 0o755); err != nil {
+		t.Skipf("filesystem rejects control chars: %v", err)
+	}
+	r2 := NewRunner(Options{Root: base, Unrestricted: true})
+	if res := r2.Run(context.Background(), "cd "+special); res.ExitCode != 0 {
+		t.Fatalf("cd control-char dir failed: %+v", res)
+	}
+	if r2.Cwd() != special {
+		t.Fatalf("Cwd = %q, want %q", r2.Cwd(), special)
 	}
 }
