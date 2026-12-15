@@ -901,12 +901,16 @@ func (r *Runner) shellInvocation(line string) (string, []string) {
 	switch strings.ToLower(r.Shell) {
 	case "bash":
 		if isWindows() {
-			// Prefer a real POSIX shell; System32\bash.exe is the WSL launcher,
-			// which fails with UTF-16 noise when WSL is absent.
-			for _, cand := range []string{"C:\\Program Files\\Git\\bin\\bash.exe", "C:\\Program Files\\Git\\usr\\bin\\bash.exe", "bash"} {
-				if _, err := exec.LookPath(cand); err == nil {
-					return cand, []string{"-lc", line}
-				}
+			// [v0.3.12 wsl-guard] Git for Windows only. The old list ended
+			// with the bare name "bash", which LookPath resolves to
+			// C:\Windows\System32\bash.exe — the WSL launcher. A line sent
+			// through it ran inside a Linux VM with a different filesystem,
+			// PATH and /proc while the caller believed it was on the host.
+			// Falling back to cmd.exe is the honest outcome: a POSIX-only
+			// command then fails visibly instead of answering with the VM's
+			// numbers.
+			if p := posixBashWindows(); p != "" {
+				return p, []string{"-lc", line}
 			}
 			return "cmd", []string{"/c", line}
 		}
@@ -917,8 +921,8 @@ func (r *Runner) shellInvocation(line string) (string, []string) {
 	case "sh":
 		if isWindows() {
 			for _, cand := range []string{"C:\\Program Files\\Git\\usr\\bin\\sh.exe", "sh"} {
-				if _, err := exec.LookPath(cand); err == nil {
-					return cand, []string{"-c", line}
+				if p, err := exec.LookPath(cand); err == nil && !wslLauncherStub(p) {
+					return p, []string{"-c", line}
 				}
 			}
 			return "cmd", []string{"/c", line}
