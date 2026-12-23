@@ -1036,8 +1036,10 @@ func TestGrepListFilesAndFilters(t *testing.T) {
 		t.Errorf("--include=*.py should have no match: rc=%d out=%q", res.ExitCode, res.Stdout)
 	}
 	res = r.Run(context.Background(), `grep -rl def . --include=*.py`)
-	if res.Stdout != "b.py\n" {
-		t.Errorf("--include=*.py = %q, want b.py", res.Stdout)
+	// [v0.3.14] recursive results carry the user-supplied root prefix now,
+	// matching GNU: `grep -rl pat .` prints ./b.py, not b.py.
+	if res.Stdout != "./b.py\n" {
+		t.Errorf("--include=*.py = %q, want ./b.py", res.Stdout)
 	}
 	res = r.Run(context.Background(), `grep -rl func . --exclude=c.go`)
 	if !strings.Contains(res.Stdout, "a.go") || strings.Contains(res.Stdout, "sub/c.go") {
@@ -1072,6 +1074,101 @@ func TestTrRangesAndClasses(t *testing.T) {
 	res = r.Run(context.Background(), `echo "a b" | tr " " "\n"`)
 	if res.Stdout != "a\nb\n" {
 		t.Errorf("tr escape = %q", res.Stdout)
+	}
+}
+
+// [v0.3.14] tr POSIX modes: -d/-s/-c were never parsed — `tr -d l` used to
+// read the SET pair ("-d","l") and translate nothing ("hello" → "hello").
+func TestTrDeleteSqueezeComplement(t *testing.T) {
+	r := testRunner(t)
+	run := func(cmd string) Result { return r.Run(context.Background(), cmd) }
+	if got := run(`echo hello | tr -d l`); got.Stdout != "heo\n" {
+		t.Errorf("tr -d = %q, want heo", got.Stdout)
+	}
+	if got := run(`echo hello | tr --delete l`); got.Stdout != "heo\n" {
+		t.Errorf("tr --delete = %q, want heo", got.Stdout)
+	}
+	if got := run(`echo aabbbcc | tr -s ab`); got.Stdout != "abcc\n" {
+		t.Errorf("tr -s = %q, want abcc", got.Stdout)
+	}
+	if got := run(`echo abc123 | tr -d [:digit:]`); got.Stdout != "abc\n" {
+		t.Errorf("tr -d class = %q, want abc", got.Stdout)
+	}
+	// -cd keeps digits only; GNU deletes the trailing newline too
+	if got := run(`echo abc123 | tr -cd [:digit:]`); got.Stdout != "123" {
+		t.Errorf("tr -cd = %q, want 123 (no trailing newline)", got.Stdout)
+	}
+	// two sets with -s: translate first, then squeeze SET2
+	if got := run(`echo aa bb | tr -s ab xy`); got.Stdout != "x y\n" {
+		t.Errorf("tr -s two sets = %q, want 'x y'", got.Stdout)
+	}
+	// -d with -s: delete SET1, then squeeze SET2
+	if got := run(`echo aaxbb | tr -ds a x`); got.Stdout != "xbb\n" {
+		t.Errorf("tr -ds = %q, want xbb", got.Stdout)
+	}
+	// complement translate: runes outside SET1 take the last rune of SET2
+	// (GNU translates the trailing newline too — no trailing \n in output)
+	if got := run(`echo abc123 | tr -c [:digit:] x`); got.Stdout != "xxx123x" {
+		t.Errorf("tr -c = %q, want xxx123x", got.Stdout)
+	}
+	// the v0.3.13 translate behaviour must survive the rewrite
+	if got := run(`cat log.txt | tr a-z A-Z`); got.Stdout != "ALPHA 1\nBETA 2\nGAMMA 3\n" {
+		t.Errorf("tr translate = %q", got.Stdout)
+	}
+	// unknown flags fall back to the external binary
+	if builtinHandles("tr", []string{"-t", "ab", "xy"}) {
+		t.Error("tr -t should fall back to external")
+	}
+	if !builtinHandles("tr", []string{"-d", "l"}) {
+		t.Error("tr -d should stay in-process")
+	}
+	if !builtinHandles("tr", []string{"a-z", "A-Z"}) {
+		t.Error("plain tr should stay in-process")
+	}
+}
+
+// [v0.3.14] GNU parity: `ls /missing` reports exit 2 with "cannot access"
+// on stderr — whether the fence rejects the absolute path first or os.Stat
+// does. It used to be exit 1 with a fence error, so `ls /nope; echo $?`
+// printed rc=1 where bash prints rc=2.
+func TestLsNonexistentExitCode(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), `ls /no_such_path_zzz`)
+	if res.ExitCode != 2 {
+		t.Errorf("missing abs: rc=%d, want 2", res.ExitCode)
+	}
+	if strings.Contains(res.Stdout, "cannot access") {
+		t.Errorf("message leaked to stdout: %q", res.Stdout)
+	}
+	if !strings.Contains(res.Stderr, "cannot access '/no_such_path_zzz'") {
+		t.Errorf("stderr missing GNU wording: %q", res.Stderr)
+	}
+	res = r.Run(context.Background(), `ls nope_missing`)
+	if res.ExitCode != 2 || !strings.Contains(res.Stderr, "cannot access 'nope_missing'") {
+		t.Errorf("missing rel: rc=%d stderr=%q", res.ExitCode, res.Stderr)
+	}
+	// composite command: $? must carry the builtin's exit code
+	res = r.Run(context.Background(), `ls /no_such_path_zzz; echo rc=$?`)
+	if res.Stdout != "rc=2\n" {
+		t.Errorf("composite stdout=%q, want 'rc=2'", res.Stdout)
+	}
+}
+
+// [v0.3.14] grep -r labels walked files with the user-supplied root prefix
+// the way GNU does: "./a.go" for root ".", "sub/c.go" for root "sub".
+func TestGrepRecursivePathPrefix(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), `grep -rl Hello . --include=*.go`)
+	if res.Stdout != "./a.go\n" {
+		t.Errorf("grep -rl . = %q, want ./a.go", res.Stdout)
+	}
+	res = r.Run(context.Background(), `grep -rl Nested sub`)
+	if res.Stdout != "sub/c.go\n" {
+		t.Errorf("grep -rl sub = %q, want sub/c.go", res.Stdout)
+	}
+	res = r.Run(context.Background(), `grep -r Hello . --include=*.go`)
+	if res.Stdout != "./a.go:func Hello() {}\n" {
+		t.Errorf("grep -r . = %q", res.Stdout)
 	}
 }
 
