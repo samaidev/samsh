@@ -19,7 +19,11 @@ func (r *Runner) RunArgv(ctx context.Context, argv []string) Result {
 
 	var buf bytes.Buffer
 	var res Result
-	if fn, ok := builtins[argv[0]]; ok && !builtinDisabled(argv[0]) {
+	// [v0.3.13] builtinHandles gates the shell path (exec.go) but was
+	// skipped here, so an argv call like ["stat","-c","%s",f] hit the
+	// builtin and printed garbage while the identical command string
+	// fell through to the real stat. Both entry points now agree.
+	if fn, ok := builtins[argv[0]]; ok && !builtinDisabled(argv[0]) && builtinHandles(argv[0], argv[1:]) {
 		res = fn(ctx, r, argv[1:], nil, &buf)
 		res.Builtin = argv[0]
 	} else {
