@@ -179,11 +179,33 @@ func biWrite(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, o
 
 func biEcho(_ context.Context, _ *Runner, args []string, _ *bytes.Buffer, out *bytes.Buffer) Result {
 	newline := true
-	if len(args) > 0 && args[0] == "-n" {
-		newline = false
+	escape := false
+	// [v0.3.13] POSIX echo flags: -n, -e, -E and combinations (-en, -ne…).
+	// `echo -e "a\nb"` used to print the literal `-e a\nb`, and every
+	// downstream pipe (wc -l, grep, sort…) then saw garbage. busybox/ash
+	// hosts speak `echo -e` natively, so agents hit this immediately.
+	// GNU echo treats `--` and a bare `-` as plain text; so do we.
+flagLoop:
+	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && !strings.HasPrefix(args[0], "--") {
+		for _, c := range args[0][1:] {
+			switch c {
+			case 'e':
+				escape = true
+			case 'n':
+				newline = false
+			case 'E':
+				escape = false
+			default:
+				break flagLoop // not a flag: print it as text
+			}
+		}
 		args = args[1:]
 	}
-	out.WriteString(strings.Join(args, " "))
+	text := strings.Join(args, " ")
+	if escape {
+		text = string(decodeEscapes(text))
+	}
+	out.WriteString(text)
 	if newline {
 		out.WriteByte('\n')
 	}
@@ -641,6 +663,28 @@ func builtinHandles(name string, args []string) bool {
 	case "head", "tail":
 		n, _ := headTailArgs(args)
 		return n >= 0
+	case "stat":
+		// [v0.3.13] The builtin only implements the default summary
+		// format: `stat -c %s f` printed "-c: no such file" plus the
+		// summary and exit 1. Any flag means the caller wants real
+		// stat semantics → the external binary.
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") && a != "-" {
+				return false
+			}
+		}
+		return true
+	case "sum":
+		// [v0.3.13] Name clash: samsh's sum adds the numbers piped in
+		// (`seq 1 10 | sum` → 55), POSIX sum prints a BSD checksum per
+		// file operand. Piped usage stays in-process; any file operand
+		// goes to the real binary so `sum f.txt` returns a checksum.
+		for _, a := range args {
+			if !strings.HasPrefix(a, "-") {
+				return false
+			}
+		}
+		return true
 	}
 	return true
 }
@@ -1010,8 +1054,18 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 	// output could not be compared with the real grep.
 	fixed := false
 	onlyMatch := false
-	var globFilter string
-
+	// [v0.3.13] -l was silently swallowed by the unknown-flag branch, so
+	// `grep -rl "main" . --include=*.go` printed every matching line of every
+	// file instead of the file list — a completely different command.
+	listFiles := false
+	quiet := false
+	var includeFilters []string // -g/--glob and --include, OR-combined
+	var excludeFilters []string // --exclude
+	// [v0.3.13] GNU getopt bundles short flags: `grep -rl pat .` used to
+	// hit the unknown-flag branch as one token "-rl", silently dropping
+	// -l and printing matching lines instead of the file list. Expand
+	// argument-less bundles (-rl, -in, -vl…) before parsing.
+	args = expandShortFlagBundle(args, "ivcnoNFlqRr")
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -1031,9 +1085,31 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 			fixed = true
 		case a == "-g" || a == "--glob":
 			if i+1 < len(args) {
-				globFilter = args[i+1]
+				includeFilters = append(includeFilters, args[i+1])
 				i++
 			}
+		case a == "-l" || a == "--files-with-matches" || a == "--file-with-matches":
+			listFiles = true
+		case a == "-q" || a == "--quiet" || a == "--silent":
+			quiet = true
+		case a == "-r" || a == "-R" || a == "--recursive":
+			// Directories were already walked recursively; the flag used to
+			// fall into the unknown-flag branch, which is fine per se — but
+			// accepting it keeps grep -r invocations on the builtin path.
+		case a == "--include":
+			if i+1 < len(args) {
+				includeFilters = append(includeFilters, args[i+1])
+				i++
+			}
+		case a == "--exclude":
+			if i+1 < len(args) {
+				excludeFilters = append(excludeFilters, args[i+1])
+				i++
+			}
+		case strings.HasPrefix(a, "--include="):
+			includeFilters = append(includeFilters, strings.TrimPrefix(a, "--include="))
+		case strings.HasPrefix(a, "--exclude="):
+			excludeFilters = append(excludeFilters, strings.TrimPrefix(a, "--exclude="))
 		case a == "-e" || a == "--regexp":
 			if i+1 < len(args) {
 				pattern = args[i+1]
@@ -1091,7 +1167,7 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 			if fi.IsDir() {
 				files, _ := r.CachedTree(p)
 				for _, f := range files {
-					if globFilter != "" && !globMatch(globFilter, f) {
+					if !globFiltersAllow(includeFilters, excludeFilters, f) {
 						continue
 					}
 					if isBinaryName(f) {
@@ -1127,7 +1203,7 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 			}
 			fileMatches++
 			matches++
-			if countOnly {
+			if countOnly || quiet || listFiles {
 				continue
 			}
 			if onlyMatch { // -o: print only the matched substrings
@@ -1150,6 +1226,15 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 				out.WriteString(l + "\n")
 			}
 		}
+		// [v0.3.13] -l: one line per file that matched, no line
+		// content. GNU precedence: -l beats -c for printing, while
+		// the exit status still reflects whether anything matched.
+		if listFiles {
+			if fileMatches > 0 {
+				out.WriteString(t.label + "\n")
+			}
+			continue
+		}
 		if countOnly && len(targets) > 1 {
 			fmt.Fprintf(out, "%s:%d\n", t.label, fileMatches)
 		} else if countOnly {
@@ -1160,6 +1245,53 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 		return Result{ExitCode: 1}
 	}
 	return Result{}
+}
+
+// globFiltersAllow applies --include (OR of any) and --exclude (any wins)
+// filters to a candidate path, matching against the base name first and the
+// full path second — the same two-pass check globMatch already used.
+func globFiltersAllow(include, exclude []string, path string) bool {
+	for _, e := range exclude {
+		if globMatch(e, path) {
+			return false
+		}
+	}
+	if len(include) == 0 {
+		return true
+	}
+	for _, g := range include {
+		if globMatch(g, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// expandShortFlagBundle splits bundled short flags ("-rl" → "-r","-l")
+// when every character in the bundle is one of the known argument-less short
+// flags. Anything else (-e, -g, --include, -n=1, file names) passes through
+// untouched.
+func expandShortFlagBundle(args []string, known string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		if len(a) > 2 && a[0] == '-' && a[1] != '-' && !strings.Contains(a, "=") {
+			bundle := true
+			for _, c := range a[1:] {
+				if !strings.ContainsRune(known, c) {
+					bundle = false
+					break
+				}
+			}
+			if bundle {
+				for _, c := range a[1:] {
+					out = append(out, "-"+string(c))
+				}
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 func globMatch(pattern, path string) bool {
@@ -1448,8 +1580,11 @@ func biTr(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out 
 	// [v0.3.8] tr must decode C escapes: `tr " " "\n"` used to map space to a
 	// literal backslash-n, turning `echo a b | tr ' ' '\n'` into one line
 	// "a\\nb" — an agent piping that into a loop got one bogus item.
-	from := decodeEscapes(args[0])
-	to := decodeEscapes(args[1])
+	// [v0.3.13] POSIX SET syntax: ranges and classes. `tr a-z A-Z` used to
+	// translate only 'a' because the set was read as the literal runes
+	// a, '-', z — `echo abc | tr a-z A-Z` returned "Abc".
+	from := expandTrSet(args[0])
+	to := expandTrSet(args[1])
 	m := make(map[rune]rune, len(from))
 	for i, c := range from {
 		if i < len(to) {
@@ -1468,6 +1603,89 @@ func biTr(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out 
 	}
 	out.WriteString(sb.String())
 	return Result{}
+}
+
+// expandTrSet expands POSIX tr SET syntax on top of the C escapes
+// decodeEscapes already handles: `a-z`/`0-9`/`A-Z` ranges and `[:class:]`
+// names (alpha digit alnum upper lower space blank punct print graph cntrl
+// xdigit). A trailing or escaped '-' stays literal, exactly as in GNU tr.
+func expandTrSet(s string) []rune {
+	rs := decodeEscapes(s)
+	var out []rune
+	for i := 0; i < len(rs); i++ {
+		// [:class:]
+		if rs[i] == '[' && i+1 < len(rs) && rs[i+1] == ':' {
+			for j := i + 2; j+1 < len(rs); j++ {
+				if rs[j] == ':' && rs[j+1] == ']' {
+					if cls := trClassRunes(string(rs[i+2 : j])); len(cls) > 0 {
+						out = append(out, cls...)
+						i = j + 1
+					}
+					break
+				}
+			}
+			continue
+		}
+		// range: a-z (a trailing '-' is literal)
+		if i+2 < len(rs) && rs[i+1] == '-' && rs[i] <= rs[i+2] {
+			for c := rs[i]; c <= rs[i+2]; c++ {
+				out = append(out, c)
+			}
+			i += 2
+			continue
+		}
+		out = append(out, rs[i])
+	}
+	return out
+}
+
+// trClassRunes returns the rune set for a POSIX character class name, or nil
+// when the name is not recognised (the set is then treated literally).
+func trClassRunes(name string) []rune {
+	var out []rune
+	addRange := func(lo, hi rune) {
+		for c := lo; c <= hi; c++ {
+			out = append(out, c)
+		}
+	}
+	switch name {
+	case "alpha":
+		addRange('a', 'z')
+		addRange('A', 'Z')
+	case "digit":
+		addRange('0', '9')
+	case "alnum":
+		addRange('a', 'z')
+		addRange('A', 'Z')
+		addRange('0', '9')
+	case "upper":
+		addRange('A', 'Z')
+	case "lower":
+		addRange('a', 'z')
+	case "space":
+		out = append(out, ' ', '\t', '\n', '\r', '\v', '\f')
+	case "blank":
+		out = append(out, ' ', '\t')
+	case "punct":
+		addRange('!', '/') // ! " # $ % & ' ( ) * + , - . /
+		addRange(':', '@') // : ; < = > ? @
+		addRange('[', '`') // [ \ ] ^ _ `
+		addRange('{', '~') // { | } ~
+	case "print":
+		addRange(' ', '~')
+	case "graph":
+		addRange('!', '~')
+	case "cntrl":
+		addRange(0, 0x1f)
+		out = append(out, 0x7f)
+	case "xdigit":
+		addRange('0', '9')
+		addRange('a', 'f')
+		addRange('A', 'F')
+	default:
+		return nil
+	}
+	return out
 }
 
 func biCut(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
@@ -1665,6 +1883,26 @@ func decodeEscapes(s string) []rune {
 				continue
 			case 'r':
 				out = append(out, '\r')
+				i++
+				continue
+			case 'a':
+				out = append(out, '\a')
+				i++
+				continue
+			case 'b':
+				out = append(out, '\b')
+				i++
+				continue
+			case 'f':
+				out = append(out, '\f')
+				i++
+				continue
+			case 'v':
+				out = append(out, '\v')
+				i++
+				continue
+			case 'e': // ESC, as in GNU echo/tr
+				out = append(out, 0x1b)
 				i++
 				continue
 			case '\\':

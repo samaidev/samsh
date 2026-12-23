@@ -96,7 +96,12 @@ func cmdRun(args []string) int {
 	if res.Stderr != "" {
 		os.Stderr.WriteString(res.Stderr)
 	}
-	if res.Err != "" && samshcore.IsWindows() {
+	// [v0.3.13] Err is the only diagnostic for a whole class of builtin
+	// failures (fence escapes, usage errors, exec-not-found) and was
+	// previously printed on Windows only, so on Linux/macOS a fenced
+	// `ls ~` exited 1 with zero bytes of output — an agent cannot debug
+	// silence. stdout stays byte-for-byte clean; only stderr grows.
+	if res.Err != "" {
 		os.Stderr.WriteString("error: " + res.Err + "\n")
 	}
 	// Timing footnote goes to stderr only when interactive, so `| wc -l` is safe.

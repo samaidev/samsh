@@ -982,3 +982,127 @@ func TestCDQuotedPathAndQuotedMarkName(t *testing.T) {
 		t.Fatalf("Cwd = %q, want %q", r2.Cwd(), special)
 	}
 }
+
+// [v0.3.13] echo -e/-n/-E regressions: `echo -e "a\nb"` used to print the
+// literal "-e a\nb", corrupting every downstream pipe.
+func TestEchoEscapes(t *testing.T) {
+	r := testRunner(t)
+	cases := []struct {
+		cmd  string
+		want string
+	}{
+		{`echo -e "a\nb"`, "a\nb\n"},
+		{`echo -n noNewline`, "noNewline"},
+		{`echo -en "x\tz"`, "x\tz"},
+		{`echo -ne "p\nq"`, "p\nq"},
+		{`echo -E "a\nb"`, "a\\nb\n"}, // -E keeps escapes literal
+		{`echo -e -E '\n'`, "\\n\n"},
+		{`echo --`, "--\n"}, // GNU echo prints -- literally
+		{`echo -x`, "-x\n"}, // unknown flag is text, not consumed
+		{`echo -`, "-\n"},   // bare dash is text
+		{`echo plain`, "plain\n"},
+	}
+	for _, c := range cases {
+		res := r.Run(context.Background(), c.cmd)
+		if res.Stdout != c.want {
+			t.Errorf("%s: stdout = %q, want %q", c.cmd, res.Stdout, c.want)
+		}
+	}
+}
+
+// [v0.3.13] grep -l / --include / -q regressions: -l was swallowed by the
+// unknown-flag branch, so `grep -rl pat .` printed matching lines instead of
+// the file list.
+func TestGrepListFilesAndFilters(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), `grep -rl func .`)
+	if strings.Contains(res.Stdout, "func") {
+		t.Errorf("-l printed line content: %q", res.Stdout)
+	}
+	if !strings.Contains(res.Stdout, "a.go") || !strings.Contains(res.Stdout, "sub/c.go") {
+		t.Errorf("-l missing files: %q", res.Stdout)
+	}
+	if res.ExitCode != 0 {
+		t.Errorf("exit = %d", res.ExitCode)
+	}
+
+	res = r.Run(context.Background(), `grep -l beta log.txt`)
+	if res.Stdout != "log.txt\n" {
+		t.Errorf("single-file -l = %q", res.Stdout)
+	}
+
+	res = r.Run(context.Background(), `grep -rl func . --include=*.py`)
+	if res.ExitCode != 1 || res.Stdout != "" {
+		t.Errorf("--include=*.py should have no match: rc=%d out=%q", res.ExitCode, res.Stdout)
+	}
+	res = r.Run(context.Background(), `grep -rl def . --include=*.py`)
+	if res.Stdout != "b.py\n" {
+		t.Errorf("--include=*.py = %q, want b.py", res.Stdout)
+	}
+	res = r.Run(context.Background(), `grep -rl func . --exclude=c.go`)
+	if !strings.Contains(res.Stdout, "a.go") || strings.Contains(res.Stdout, "sub/c.go") {
+		t.Errorf("--exclude broken: %q", res.Stdout)
+	}
+
+	res = r.Run(context.Background(), `grep -q beta log.txt`)
+	if res.ExitCode != 0 || res.Stdout != "" {
+		t.Errorf("-q match: rc=%d out=%q", res.ExitCode, res.Stdout)
+	}
+	res = r.Run(context.Background(), `grep -q zzzz log.txt`)
+	if res.ExitCode != 1 || res.Stdout != "" {
+		t.Errorf("-q no-match: rc=%d out=%q", res.ExitCode, res.Stdout)
+	}
+}
+
+// [v0.3.13] tr SET syntax: ranges (a-z) and classes ([:lower:]).
+func TestTrRangesAndClasses(t *testing.T) {
+	r := testRunner(t)
+	res := r.Run(context.Background(), `cat log.txt | tr a-z A-Z`)
+	if res.Stdout != "ALPHA 1\nBETA 2\nGAMMA 3\n" {
+		t.Errorf("tr range = %q", res.Stdout)
+	}
+	res = r.Run(context.Background(), `cat log.txt | tr [:lower:] [:upper:]`)
+	if res.Stdout != "ALPHA 1\nBETA 2\nGAMMA 3\n" {
+		t.Errorf("tr class = %q", res.Stdout)
+	}
+	res = r.Run(context.Background(), `echo abc | tr abc x-y`)
+	if res.Stdout != "xyy\n" {
+		t.Errorf("tr shorter TO = %q, want xyy", res.Stdout)
+	}
+	res = r.Run(context.Background(), `echo "a b" | tr " " "\n"`)
+	if res.Stdout != "a\nb\n" {
+		t.Errorf("tr escape = %q", res.Stdout)
+	}
+}
+
+// [v0.3.13] stat/sum gate: flags (stat) and file operands (sum) must fall
+// back to the real binaries on every entry path, including RunArgv.
+func TestStatAndSumFallback(t *testing.T) {
+	if builtinHandles("stat", []string{"-c", "%s", "log.txt"}) {
+		t.Error("stat -c should fall back to external")
+	}
+	if !builtinHandles("stat", []string{"log.txt"}) {
+		t.Error("plain stat should stay in-process")
+	}
+	if builtinHandles("sum", []string{"log.txt"}) {
+		t.Error("sum with a file operand should fall back (POSIX checksum)")
+	}
+	if !builtinHandles("sum", []string{}) {
+		t.Error("piped sum (no operands) should stay in-process")
+	}
+
+	r := testRunner(t)
+	// RunArgv used to skip the builtinHandles gate entirely.
+	res := r.RunArgv(context.Background(), []string{"stat", "-c", "%s", "log.txt"})
+	if res.Builtin == "stat" {
+		t.Errorf("RunArgv stat -c hit the builtin: %q", res.Stdout)
+	}
+	if strings.Contains(res.Stdout, "no such file") {
+		t.Errorf("RunArgv stat -c printed builtin garbage: %q", res.Stdout)
+	}
+	// Piped number-summing keeps working through the builtin.
+	res = r.Run(context.Background(), `seq 1 10 | sum`)
+	if strings.TrimSpace(res.Stdout) != "55" {
+		t.Errorf("seq 1 10 | sum = %q, want 55", res.Stdout)
+	}
+}

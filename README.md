@@ -171,7 +171,9 @@ stat      sum    tac     tail    time    touch   tr       true
 uniq      wc     which   whoami
 ```
 
-Pass `SAMSH_NO_BUILTIN=rg,jq` (or `1` for all) to force the external `PATH` binary instead. When an unsupported flag is passed to a read-only built-in, samsh automatically falls back to the external binary.
+Pass `SAMSH_NO_BUILTIN=rg,jq` (or `1` for all) to force the external `PATH` binary instead. When an unsupported flag is passed to a read-only built-in, samsh automatically falls back to the external binary — `stat` (any flag) and `sum` (with a file operand, where POSIX `sum` is a checksum tool, not samsh's stdin number-adder) are gated the same way.
+
+`echo` understands `-e`, `-n`, `-E` and combinations (`-en`), so `echo -e "a\nb"` prints two lines exactly as bash/busybox do. `grep` supports `-l`, `--include=`/`--exclude=`, `-r` and `-q` (including bundled flags like `-rl`), and `tr` expands POSIX sets — `tr a-z A-Z`, `tr [:lower:] [:upper:]`.
 
 `outline` is the highest-value one: it lists symbol declarations with `path:line` for Go, Rust, Python, JS/TS, Java, C/C++, Ruby, Swift, Kotlin and shell — the cheapest way for an agent to see a codebase's shape without reading a single file.
 
