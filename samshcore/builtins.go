@@ -424,12 +424,22 @@ func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *byt
 		// only ever looked at rest[0] and silently dropped the others (one
 		// line of output for four files).
 		code := 0
+		var errBuf strings.Builder
 		for _, t := range rest {
 			sub := &bytes.Buffer{}
 			if res := lsOne(r, t, long, all, byTime, reverse, sub); res.ExitCode != 0 {
 				code = res.ExitCode
+				// [v0.3.14] lsOne now reports "cannot access" via Stderr;
+				// the wrapper used to drop it, losing GNU's message in
+				// multi-target listings.
+				if res.Stderr != "" {
+					errBuf.WriteString(res.Stderr)
+				}
 			}
 			out.Write(sub.Bytes())
+		}
+		if errBuf.Len() > 0 {
+			return Result{ExitCode: code, Stderr: errBuf.String()}
 		}
 		return Result{ExitCode: code}
 	}
@@ -439,6 +449,16 @@ func biLs(_ context.Context, r *Runner, args []string, _ *bytes.Buffer, out *byt
 	}
 	abs, err := r.fence(target)
 	if err != nil {
+		// [v0.3.14] GNU parity on the exit code: `ls /nope` reports exit 2
+		// with "cannot access". A missing path can fail the fence first
+		// (absolute paths outside the root), which used to surface as a
+		// bare fence error with exit 1 — an agent diffing `$?` against
+		// bash saw 1 vs 2. Nonexistence is public knowledge (bash's own ls
+		// prints it), so report it the GNU way.
+		if _, serr := os.Stat(target); serr != nil {
+			return Result{ExitCode: 2, Err: "ls: cannot access '" + target + "': No such file or directory",
+				Stderr: "ls: cannot access '" + target + "': No such file or directory\n"}
+		}
 		return Result{ExitCode: 1, Err: err.Error()}
 	}
 	info, err := os.Stat(abs)
@@ -682,6 +702,26 @@ func builtinHandles(name string, args []string) bool {
 		for _, a := range args {
 			if !strings.HasPrefix(a, "-") {
 				return false
+			}
+		}
+		return true
+	case "tr":
+		// [v0.3.14] The builtin implements translate plus the -d/-s/-c
+		// POSIX modes (short and long forms). Anything else (-t, -u,
+		// --help…) is exactly the case where the caller wants real tr
+		// semantics → the external binary.
+		for _, a := range args {
+			if a == "--delete" || a == "--squeeze-repeats" || a == "--complement" {
+				continue
+			}
+			if len(a) > 1 && a[0] == '-' && !strings.HasPrefix(a, "--") {
+				for _, c := range a[1:] {
+					switch c {
+					case 'd', 's', 'c', 'C':
+					default:
+						return false
+					}
+				}
 			}
 		}
 		return true
@@ -1166,6 +1206,7 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 			}
 			if fi.IsDir() {
 				files, _ := r.CachedTree(p)
+				rootRel, _ := filepath.Rel(r.Cwd(), abs)
 				for _, f := range files {
 					if !globFiltersAllow(includeFilters, excludeFilters, f) {
 						continue
@@ -1177,7 +1218,7 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 					if e != nil {
 						continue
 					}
-					targets = append(targets, target{f, data})
+					targets = append(targets, target{grepLabel(p, rootRel, f), data})
 				}
 				continue
 			}
@@ -1245,6 +1286,27 @@ func biGrep(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 		return Result{ExitCode: 1}
 	}
 	return Result{}
+}
+
+// grepLabel renders a walked file the way GNU grep labels it: the
+// user-supplied root joined with the file's position under it. CachedTree
+// yields cwd-relative paths ("t1.go"), while GNU prints "./t1.go" for
+// `grep -r pat .`, "src/t1.go" for root "src" and "/etc/x" for an absolute
+// root. The v0.3.13 release notes called the bare-name form a shared
+// CachedTree convention and left it; fixing it at the grep layer only keeps
+// every other caller (ls/find/fd) unchanged.
+func grepLabel(root, rootRel, walked string) string {
+	if rootRel == "." {
+		return "./" + walked
+	}
+	if inner, ok := strings.CutPrefix(walked, rootRel+"/"); ok {
+		r := strings.TrimSuffix(root, "/")
+		if r == "" {
+			r = "/"
+		}
+		return r + "/" + inner
+	}
+	return walked
 }
 
 // globFiltersAllow applies --include (OR of any) and --exclude (any wins)
@@ -1570,10 +1632,52 @@ func biUniq(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, ou
 }
 
 func biTr(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out *bytes.Buffer) Result {
-	if len(args) < 2 {
-		return Result{ExitCode: 1, Err: "tr: usage: tr FROM TO"}
+	// [v0.3.14] POSIX tr modes. The builtin used to read args[0]/args[1] as
+	// FROM/TO unconditionally, so `tr -d l` translated the set "-d" (no 'l'
+	// or 'd' in "hello" → output unchanged) and `tr -s ab` translated "-s".
+	// -d, -s, -c/-C and their long forms are real modes now; unknown flags
+	// are rejected (builtinHandles routes them to the external binary).
+	var del, squeeze, complement bool
+	var ops []string
+	for _, a := range args {
+		switch {
+		case a == "--delete":
+			del = true
+		case a == "--squeeze-repeats":
+			squeeze = true
+		case a == "--complement":
+			complement = true
+		case len(a) > 1 && a[0] == '-' && !strings.HasPrefix(a, "--"):
+			for _, c := range a[1:] {
+				switch c {
+				case 'd':
+					del = true
+				case 's':
+					squeeze = true
+				case 'c', 'C':
+					complement = true
+				default:
+					return Result{ExitCode: 1, Err: fmt.Sprintf("tr: invalid option -- '%c'", c)}
+				}
+			}
+		default:
+			ops = append(ops, a)
+		}
 	}
-	data := fromFilesOrStdin(r, args[2:], stdin)
+	if len(ops) < 1 {
+		return Result{ExitCode: 1, Err: "tr: missing operand"}
+	}
+	// How many leading operands are SETs: translate takes two, single-set
+	// modes (-d, bare -s) take one. Anything beyond that keeps the legacy
+	// samsh extension of naming input files.
+	sets := 2
+	if (del || squeeze) && len(ops) < 2 {
+		sets = 1
+	}
+	if len(ops) < sets {
+		return Result{ExitCode: 1, Err: "tr: missing operand"}
+	}
+	data := fromFilesOrStdin(r, ops[sets:], stdin)
 	if data == nil {
 		return Result{ExitCode: 1, Err: "tr: no input"}
 	}
@@ -1583,26 +1687,109 @@ func biTr(_ context.Context, r *Runner, args []string, stdin *bytes.Buffer, out 
 	// [v0.3.13] POSIX SET syntax: ranges and classes. `tr a-z A-Z` used to
 	// translate only 'a' because the set was read as the literal runes
 	// a, '-', z — `echo abc | tr a-z A-Z` returned "Abc".
-	from := expandTrSet(args[0])
-	to := expandTrSet(args[1])
-	m := make(map[rune]rune, len(from))
-	for i, c := range from {
-		if i < len(to) {
-			m[c] = to[i]
-		} else if len(to) > 0 {
-			m[c] = to[len(to)-1]
+	set1 := expandTrSet(ops[0])
+	var set2 []rune
+	if len(ops) >= 2 {
+		set2 = expandTrSet(ops[1])
+	}
+	inSet1 := make(map[rune]bool, len(set1))
+	for _, c := range set1 {
+		inSet1[c] = true
+	}
+
+	var sb strings.Builder
+	switch {
+	case del:
+		// tr -d SET: delete every rune in SET (-c: every rune NOT in SET).
+		// With -s too, GNU deletes SET1 first, then squeezes SET2 (SET1
+		// when no second operand was given).
+		for _, c := range string(data) {
+			// keep runes outside SET1, or — with -c — runes inside SET1
+			if inSet1[c] == complement {
+				sb.WriteRune(c)
+			}
+		}
+		if squeeze && len(ops) >= 2 {
+			sq := squeezeSet(set2)
+			out.WriteString(squeezeRuns(sb.String(), sq))
+			return Result{}
+		}
+		out.WriteString(sb.String())
+		return Result{}
+	case squeeze:
+		// tr -s SET: collapse runs of SET runes to one. With two operands
+		// GNU translates first, then squeezes SET2.
+		if len(ops) >= 2 {
+			translated := translateRunes(string(data), set1, set2, complement)
+			out.WriteString(squeezeRuns(translated, squeezeSet(set2)))
+		} else {
+			out.WriteString(squeezeRuns(string(data), squeezeSet(set1)))
+		}
+		return Result{}
+	default:
+		out.WriteString(translateRunes(string(data), set1, set2, complement))
+	}
+	return Result{}
+}
+
+// translateRunes maps runes of s from set1 onto set2 (GNU rules: a shorter
+// TO repeats its last rune; with --complement runes NOT in set1 map to the
+// last rune of set2 while set1 runes pass through unchanged).
+func translateRunes(s string, set1, set2 []rune, complement bool) string {
+	if len(set2) == 0 {
+		return s
+	}
+	m := make(map[rune]rune, len(set1))
+	for i, c := range set1 {
+		if i < len(set2) {
+			m[c] = set2[i]
+		} else {
+			m[c] = set2[len(set2)-1]
 		}
 	}
+	last := set2[len(set2)-1]
 	var sb strings.Builder
-	for _, c := range string(data) {
+	for _, c := range s {
+		if complement {
+			if _, ok := m[c]; ok {
+				sb.WriteRune(c)
+			} else {
+				sb.WriteRune(last)
+			}
+			continue
+		}
 		if rep, ok := m[c]; ok {
 			sb.WriteRune(rep)
 		} else {
 			sb.WriteRune(c)
 		}
 	}
-	out.WriteString(sb.String())
-	return Result{}
+	return sb.String()
+}
+
+// squeezeSet builds the set of runes whose runs collapse under -s.
+func squeezeSet(set []rune) map[rune]bool {
+	m := make(map[rune]bool, len(set))
+	for _, c := range set {
+		m[c] = true
+	}
+	return m
+}
+
+// squeezeRuns collapses each run of a rune in sq to a single occurrence.
+func squeezeRuns(s string, sq map[rune]bool) string {
+	var sb strings.Builder
+	var prev rune
+	first := true
+	for _, c := range s {
+		if !first && c == prev && sq[c] {
+			continue
+		}
+		sb.WriteRune(c)
+		prev = c
+		first = false
+	}
+	return sb.String()
 }
 
 // expandTrSet expands POSIX tr SET syntax on top of the C escapes
@@ -1924,12 +2111,22 @@ func decodeEscapes(s string) []rune {
 func lsOne(r *Runner, target string, long, all, byTime, reverse bool, out *bytes.Buffer) Result {
 	abs, err := r.fence(target)
 	if err != nil {
+		// [v0.3.14] Same GNU-parity rule as biLs: a missing target is
+		// exit 2 with the "cannot access" wording even when the raw
+		// path also trips the fence.
+		if _, serr := os.Stat(target); serr != nil {
+			return Result{ExitCode: 2, Err: "ls: cannot access '" + target + "'",
+				Stderr: "ls: cannot access '" + target + "': No such file or directory\n"}
+		}
 		return Result{ExitCode: 1, Err: err.Error()}
 	}
 	info, err := os.Stat(abs)
 	if err != nil {
-		fmt.Fprintf(out, "ls: cannot access '%s': No such file or directory\n", target)
-		return Result{ExitCode: 2}
+		// [v0.3.14] GNU prints "cannot access" on stderr; this used to go
+		// into the stdout buffer, so `ls a /nope` mixed the message into
+		// the listing where bash keeps the streams apart.
+		return Result{ExitCode: 2, Err: "ls: " + err.Error(),
+			Stderr: "ls: cannot access '" + target + "': No such file or directory\n"}
 	}
 	if !info.IsDir() {
 		if long {
